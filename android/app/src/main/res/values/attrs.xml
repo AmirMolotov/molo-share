@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="moloButtonFill" format="color" />
+    <attr name="moloButtonInk" format="color" />
+    <attr name="moloButtonRipple" format="color" />
+</resources>

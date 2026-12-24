@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="MoloTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#6928d5</item>
+        <item name="android:windowBackground">#eeedf8</item>
+        <item name="android:statusBarColor">#eeedf8</item>
+        <item name="android:navigationBarColor">#eeedf8</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:buttonStyle">@style/MoloButton</item>
+        <item name="moloButtonFill">#edddff</item>
+        <item name="moloButtonInk">#6928d5</item>
+        <item name="moloButtonRipple">#246928d5</item>
+    </style>
+    <style name="MoloDarkTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#d1acff</item>
+        <item name="android:windowBackground">#17171e</item>
+        <item name="android:statusBarColor">#17171e</item>
+        <item name="android:navigationBarColor">#17171e</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:buttonStyle">@style/MoloButton</item>
+        <item name="moloButtonFill">#522489</item>
+        <item name="moloButtonInk">#d1acff</item>
+        <item name="moloButtonRipple">#45d1acff</item>
+    </style>
+    <style name="MoloRemoteTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:colorAccent">#e8eaed</item>
+        <item name="android:windowBackground">#181a1d</item>
+        <item name="android:statusBarColor">#181a1d</item>
+        <item name="android:navigationBarColor">#181a1d</item>
+        <item name="android:colorBackground">#181a1d</item>
+    </style>
+    <style name="MoloButton" parent="android:style/Widget.Material.Light.Button">
+        <item name="android:background">@drawable/molo_button</item>
+        <item name="android:backgroundTint">@null</item>
+        <item name="android:stateListAnimator">@null</item>
+        <item name="android:textAllCaps">false</item>
+        <item name="android:textColor">?attr/moloButtonInk</item>
+        <item name="android:minHeight">48dp</item>
+        <item name="android:paddingStart">16dp</item>
+        <item name="android:paddingEnd">16dp</item>
+    </style>
+</resources>

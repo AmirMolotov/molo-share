@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#eeedf8">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Molo Share">
+  <title>Molo Share</title>
+  <link rel="manifest" href="/app/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/app/icon-180.png">
+  <link rel="icon" href="/app/icon-192.png">
+  <link rel="stylesheet" href="/app/app.css">
+  <script defer src="/app/qr-libs.js"></script>
+  <script type="module" src="/app/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <span class="brand-icon" data-icon="share" aria-hidden="true"></span>
+    <strong>Molo Share</strong>
+    <span id="connection" class="connection">Disconnected</span>
+  </header>
+  <div class="workspace">
+    <nav class="tabs" aria-label="Molo Share">
+      <button type="button" data-tab="files" aria-current="page"><span data-icon="folder"></span>Files</button>
+      <button type="button" data-tab="optical"><span data-icon="qr"></span>Offline QR</button>
+      <button type="button" data-tab="nearby"><span data-icon="nearby"></span>Nearby</button>
+      <button type="button" data-tab="settings"><span data-icon="settings"></span>Settings</button>
+    </nav>
+    <main id="workspace">
+      <section id="files" class="page" aria-label="Files">
+        <header class="library">
+          <div class="library-heading">
+            <button type="button" id="up" class="icon" data-icon="back" aria-label="Up a folder" hidden></button>
+            <div class="library-title"><h1 id="folder">Shared files</h1><p id="file-count"></p></div>
+            <button type="button" id="refresh" class="icon" data-icon="refresh" aria-label="Refresh files" hidden></button>
+            <button type="button" id="pair" class="icon" data-icon="scan" aria-label="Pair a device"></button>
+          </div>
+          <label class="button primary" id="send" hidden><span data-icon="upload"></span>Send files<input type="file" id="upload" multiple class="file-input"></label>
+        </header>
+        <p id="file-status" class="message" role="status">Open a Molo Share pairing link or connect a device.</p>
+        <div class="gallery">
+          <ul id="items" class="grid" aria-label="Shared files"></ul>
+          <div id="alphabet" class="alphabet" aria-label="Jump to a letter" hidden></div>
+          <output id="letter" class="letter" hidden></output>
+        </div>
+      </section>
+      <section id="optical" class="page" aria-label="Offline QR" hidden>
+        <h1>Offline QR</h1>
+        <div class="panel stack">
+          <h2>Send by camera</h2>
+          <label class="button primary file-action"><span data-icon="upload"></span>Choose a file<input id="qr-file" type="file" class="file-input"></label>
+          <div class="settings-line"><label for="fps">Frames per second</label><input id="fps" type="number" min="1" max="60" value="12" inputmode="numeric"></div>
+          <div class="settings-line"><label for="chunk-size">Bytes per frame</label><select id="chunk-size"><option>240</option><option selected>480</option><option>600</option></select></div>
+          <p id="qr-rate" class="quiet"></p>
+          <output id="qr-out-status" role="status" hidden></output>
+          <div id="qr-out" class="qr-display" hidden><canvas id="qr-code" aria-label="File transfer QR"></canvas><button type="button" id="qr-play" class="primary">Start playback</button></div>
+        </div>
+        <div class="panel stack">
+          <h2>Receive by camera</h2>
+          <button type="button" id="qr-receive"><span data-icon="scan"></span>Scan transfer QR</button>
+          <output id="qr-in-status" role="status"></output>
+        </div>
+      </section>
+      <section id="nearby" class="page" aria-label="Nearby" hidden>
+        <h1>Nearby</h1>
+        <form id="pair-form" class="panel stack">
+          <label for="pair-link">Pairing or inbox link</label>
+          <input id="pair-link" type="url" required inputmode="url" autocomplete="off" placeholder="Paste a Molo Share link">
+          <div class="actions"><button type="submit" class="primary">Connect</button><button type="button" id="pair-scan"><span data-icon="scan"></span>Scan QR</button><button type="button" id="disconnect" hidden>Disconnect</button></div>
+          <output id="pair-status" role="status"></output>
+          <canvas id="pair-code" class="pair-code" aria-label="Current share QR" hidden></canvas>
+          <button type="button" id="share-link" hidden><span data-icon="share"></span>Share this link</button>
+        </form>
+        <div class="panel stack">
+          <h2>Browser to browser</h2>
+          <p id="peer-note" class="quiet">Connect two browsers on the same Wi‑Fi to send files directly.</p>
+          <div class="actions"><button type="button" id="peer-create">Create invite</button><button type="button" id="peer-scan"><span data-icon="scan"></span>Scan invite</button></div>
+          <form id="peer-form" class="stack"><label for="peer-input">Invite or answer</label><textarea id="peer-input" rows="2" required></textarea><button type="submit">Use code</button></form>
+          <canvas id="peer-code" class="pair-code" aria-label="Nearby connection code" hidden></canvas>
+          <label id="peer-copy-label" class="stack" hidden>Copy this code<textarea id="peer-copy" readonly rows="2"></textarea></label>
+          <label class="button primary file-action" id="peer-send" hidden><span data-icon="upload"></span>Send file<input id="peer-file" type="file" class="file-input"></label>
+          <output id="peer-status" role="status"></output>
+        </div>
+      </section>
+      <section id="settings" class="page" aria-label="Settings" hidden>
+        <h1>Settings</h1>
+        <div class="panel stack">
+          <div class="settings-line"><label for="theme">Appearance</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
+          <button type="button" id="notifications" hidden>Enable notifications</button>
+          <p id="install" class="quiet">On iPhone, use Safari’s Share menu and choose Add to Home Screen.</p>
+          <p id="secure-note" class="quiet" hidden>Live camera scanning and offline storage require a trusted HTTPS address. On Wi‑Fi, scan the pairing QR with your phone’s Camera app.</p>
+        </div>
+      </section>
+    </main>
+    <aside class="activity" aria-label="Activity">
+      <h2>Activity</h2>
+      <p class="quiet" id="empty-activity">No transfers yet.</p>
+      <ul id="activity"></ul>
+    </aside>
+  </div>
+  <dialog id="viewer" class="viewer" aria-labelledby="viewer-title">
+    <header class="viewer-top"><button class="icon" type="button" id="viewer-close" data-icon="back" aria-label="Back to gallery"></button><h2 id="viewer-title"></h2><button class="icon" type="button" id="fullscreen" data-icon="expand" aria-label="Fullscreen"></button></header>
+    <div id="media-stage">
+      <video id="video" playsinline preload="metadata" hidden></video>
+      <div id="photos" class="photos" hidden></div>
+      <div id="video-controls" hidden>
+        <div class="transport"><button type="button" class="icon" id="rewind" data-icon="rewind" aria-label="Back 10 seconds"></button><button type="button" class="icon" id="play" data-icon="play" aria-label="Play"></button><button type="button" class="icon" id="forward" data-icon="forward" aria-label="Forward 10 seconds"></button></div>
+        <output id="jump" role="status" hidden></output>
+        <div class="timeline"><output id="preview-time" hidden></output><output id="elapsed">0:00</output><input type="range" id="seek" min="0" max="0" step="0.05" value="0" aria-label="Video position"><output id="duration">0:00</output></div>
+      </div>
+    </div>
+    <p id="viewer-error" role="status" hidden>This format could not play in the browser. <a id="viewer-download">Download file</a></p>
+  </dialog>
+  <dialog id="scanner" aria-labelledby="scan-title">
+    <div class="stack">
+      <div class="settings-line"><h2 id="scan-title">Scan QR</h2><button class="icon" type="button" id="scan-close" data-icon="close" aria-label="Close scanner"></button></div>
+      <video id="camera" muted autoplay playsinline hidden></video>
+      <canvas id="scan-canvas" hidden></canvas>
+      <output id="scan-status" role="status"></output>
+      <button type="button" id="qr-repair" hidden>Recover missing frames over Wi‑Fi</button>
+      <label id="scan-still" class="button" hidden>Scan a photo<input id="scan-image" type="file" accept="image/*" capture="environment" class="file-input"></label>
+    </div>
+  </dialog>
+  <noscript>Molo Share needs JavaScript to connect and transfer files.</noscript>
+</body>
+</html>
