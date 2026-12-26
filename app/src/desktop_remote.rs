@@ -20,8 +20,10 @@ use subtle::ConstantTimeEq;
 
 #[path = "desktop_remote_display.rs"]
 mod display;
+pub mod viewer;
 
 const PORT: u16 = 48733;
+const PAIRING_PREFIX: &str = "MOLODESK:";
 const WAITING: u8 = 0;
 const CONNECTED: u8 = 1;
 const ENDED: u8 = 2;
@@ -67,10 +69,32 @@ impl Control {
 
 pub struct RemoteSession {
     pub qr: Pixels,
+    pub code: String,
     control: Arc<Control>,
 }
 
 impl RemoteSession {
+    pub fn browser_handler(session: Option<&Self>) -> molo_share_core::server::BrowserRemoteHandler {
+        use molo_share_core::server::BrowserRemoteAccess;
+
+        let host = session.map(|session| (Arc::downgrade(&session.control), session.code.clone()));
+        Arc::new(move |access, code, channel| {
+            let loopback = match access {
+                BrowserRemoteAccess::Local => false,
+                BrowserRemoteAccess::Https(browser) => {
+                    ensure!(host.as_ref().is_some_and(|(control, expected)| {
+                        bool::from(code.as_bytes().ct_eq(expected.as_bytes()))
+                            && control.upgrade().is_some_and(|control|
+                                control.phase.load(Ordering::Acquire) == WAITING)
+                    }), "Get a current Remote Control link from this PC.");
+                    ensure!(std::net::UdpSocket::bind((browser, 0)).is_err(), "Open the link on another device.");
+                    true
+                }
+            };
+            viewer::serve_browser(code, loopback, channel)
+        })
+    }
+
     pub fn start(host: Ipv4Addr, waker: Waker) -> Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, PORT))
             .context("Could not start Remote Control on port 48733")?;
@@ -80,16 +104,15 @@ impl RemoteSession {
         let CertifiedKey { cert, signing_key } =
             rcgen::generate_simple_self_signed(vec![host.to_string()])?;
         let pin = hex(&Sha256::digest(cert.der().as_ref()));
-        let config =
-            ServerConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
-                .with_safe_default_protocol_versions()?
-                .with_no_client_auth()
-                .with_single_cert(
-                    vec![cert.der().clone()],
-                    PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
-                )?;
+        let config = ServerConfig::builder_with_provider(tls_provider().into())
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+            )?;
         let code = format!(
-            "MOLODESK:{}",
+            "{PAIRING_PREFIX}{}",
             json!({"host": host.to_string(), "port": PORT, "pin": pin, "token": token})
         );
         let qr = crate::playback::qr_pixels(&code)?;
@@ -124,7 +147,7 @@ impl RemoteSession {
                 worker_control.phase.store(ENDED, Ordering::Release);
                 waker();
             })?;
-        Ok(Self { qr, control })
+        Ok(Self { qr, code, control })
     }
 
     pub fn connected(&self) -> bool {
@@ -141,7 +164,7 @@ impl RemoteSession {
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_else(|| "Android device".into())
+            .unwrap_or_else(|| "Remote device".into())
     }
 
     pub fn diagnostics(&self) -> String {
@@ -168,6 +191,11 @@ impl Drop for RemoteSession {
 
 fn hex(data: &[u8]) -> String {
     data.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[expect(deprecated, reason = "Molo Share builds rustls with the ring provider")]
+fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
 }
 
 fn random_token() -> Result<String> {
@@ -261,9 +289,9 @@ fn listen(
                     .and_then(molo_share_core::server::device_label);
             }
             control.record(if phase == WAITING {
-                "Android pairing accepted"
+                "Remote pairing accepted"
             } else {
-                "Android resumed the session"
+                "Controller resumed the session"
             });
             waker();
             let _ = io.sock.set_read_timeout(Some(STREAM_TIMEOUT));
@@ -272,7 +300,7 @@ fn listen(
             match outcome {
                 Err(error) if error.downcast_ref::<io::Error>().is_some() => {
                     control.record_failure(
-                        "Display stream interrupted; waiting for Android to reconnect",
+                        "Display stream interrupted; waiting for the controller to reconnect",
                         &error,
                     );
                     expires = Instant::now() + RECONNECT_WINDOW;
@@ -322,6 +350,7 @@ fn read_json<T: DeserializeOwned>(io: &mut impl Read) -> Result<T> {
 
 fn write_json(io: &mut impl Write, value: &impl Serialize) -> Result<()> {
     let bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() <= MAX_MESSAGE, "Remote message is too large");
     io.write_all(&(bytes.len() as u32).to_be_bytes())?;
     io.write_all(&bytes)?;
     Ok(())
@@ -335,10 +364,10 @@ fn session(
 ) -> Result<()> {
     write_json(
         io,
-        &json!({"ok": true, "resume": resume_token, "frameModes": true}),
+        &json!({"ok": true, "resume": resume_token, "frameModes": true, "nativeKeys": true}),
     )?;
     io.flush()?;
-    let mut mouse = display::Mouse::default();
+    let mut input = display::RemoteInput::default();
     let mut prior = None;
     let mut last_quality = None;
     let mut capture = display::Frames::default();
@@ -347,7 +376,7 @@ fn session(
         let request: Request = read_json(io)?;
         if request.close {
             control.record(format!(
-                "Android requested disconnect after {frames} display frames"
+                "Controller requested disconnect after {frames} display frames"
             ));
             return Ok(());
         }
@@ -359,7 +388,7 @@ fn session(
             .find(|monitor| Some(monitor.id.as_str()) == desired)
             .or_else(|| displays.first())
         else {
-            mouse.release();
+            input.release();
             prior = None;
             capture.invalidate();
             write_json(
@@ -379,14 +408,17 @@ fn session(
         let mut input_unavailable = false;
         let same_display = prior.as_ref() == Some(&geometry);
         if !same_display {
-            mouse.release();
+            input.release();
         } else {
             for command in request.input {
                 if control.phase.load(Ordering::Acquire) != CONNECTED {
                     return Ok(());
                 }
-                input_unavailable |= !mouse.apply(command, screen.bounds);
+                input_unavailable |= !input.apply(command, screen.bounds);
             }
+        }
+        if input_unavailable {
+            input.release();
         }
         let quality = request.quality.unwrap_or(display::Quality::Legacy);
         if !same_display || last_quality != Some(quality) || input_unavailable {
@@ -408,7 +440,7 @@ fn session(
         };
         let available = unchanged || !jpeg.is_empty();
         if !available {
-            mouse.release();
+            input.release();
             capture.invalidate();
         }
         write_json(

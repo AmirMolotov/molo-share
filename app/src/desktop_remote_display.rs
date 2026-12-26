@@ -1,5 +1,6 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use windows::{
     Win32::{
         Foundation::{LPARAM, RECT},
@@ -15,7 +16,8 @@ use windows::{
             Input::KeyboardAndMouse::{
                 GetActiveWindow, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS,
                 KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-                MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_RIGHTDOWN,
+                MOUSE_EVENT_FLAGS, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+                MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN,
                 MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput, VIRTUAL_KEY,
                 VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB,
                 VK_UP,
@@ -272,30 +274,86 @@ fn capture_pixels(bounds: RECT, limit: f32, pixels: &mut Vec<u8>) -> Result<(u16
     Ok((width as u16, height as u16))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    Move { x: f32, y: f32 },
-    Left { x: f32, y: f32 },
-    Right { x: f32, y: f32 },
-    Down { x: f32, y: f32 },
-    Up { x: f32, y: f32 },
-    Wheel { x: f32, y: f32, steps: i32 },
-    Text { value: String },
-    Key { value: String },
+    Move {
+        x: f32,
+        y: f32,
+    },
+    Left {
+        x: f32,
+        y: f32,
+    },
+    Right {
+        x: f32,
+        y: f32,
+    },
+    Down {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: Button,
+    },
+    Up {
+        x: f32,
+        y: f32,
+        #[serde(default)]
+        button: Button,
+    },
+    Wheel {
+        x: f32,
+        y: f32,
+        steps: i32,
+    },
+    Text {
+        value: String,
+    },
+    Key {
+        value: String,
+    },
+    KeyEvent {
+        vk: u16,
+        extended: bool,
+        down: bool,
+    },
+    Release,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Button {
+    #[default]
+    Left,
+    Right,
+    Middle,
+}
+
+impl Button {
+    fn event(self, down: bool) -> INPUT {
+        let flags = match (self, down) {
+            (Self::Left, true) => MOUSEEVENTF_LEFTDOWN,
+            (Self::Left, false) => MOUSEEVENTF_LEFTUP,
+            (Self::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+            (Self::Right, false) => MOUSEEVENTF_RIGHTUP,
+            (Self::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+            (Self::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+        };
+        mouse(flags, 0)
+    }
 }
 
 #[derive(Default)]
-pub struct Mouse {
-    down: bool,
+pub struct RemoteInput {
+    buttons: BTreeSet<Button>,
+    keys: BTreeSet<(u16, bool)>,
 }
 
-impl Mouse {
+impl RemoteInput {
     pub fn release(&mut self) {
-        if self.down {
-            send(&[mouse(MOUSEEVENTF_LEFTUP, 0)]);
-            self.down = false;
-        }
+        self.buttons.retain(|button| !send(&[button.event(false)]));
+        self.keys
+            .retain(|&(vk, extended)| !send(&[physical_key(vk, extended, false)]));
     }
 
     pub fn apply(&mut self, command: Command, bounds: RECT) -> bool {
@@ -303,8 +361,8 @@ impl Mouse {
             Command::Move { x, y }
             | Command::Left { x, y }
             | Command::Right { x, y }
-            | Command::Down { x, y }
-            | Command::Up { x, y }
+            | Command::Down { x, y, .. }
+            | Command::Up { x, y, .. }
             | Command::Wheel { x, y, .. } => Some((*x, *y)),
             _ => None,
         };
@@ -327,12 +385,18 @@ impl Mouse {
                 mouse(MOUSEEVENTF_RIGHTDOWN, 0),
                 mouse(MOUSEEVENTF_RIGHTUP, 0),
             ]),
-            Command::Down { .. } => {
-                self.down = send(&[mouse(MOUSEEVENTF_LEFTDOWN, 0)]);
-                self.down
+            Command::Down { button, .. } => {
+                if !send(&[button.event(true)]) {
+                    return false;
+                }
+                self.buttons.insert(button);
+                true
             }
-            Command::Up { .. } => {
-                self.release();
+            Command::Up { button, .. } => {
+                if self.buttons.contains(&button) && !send(&[button.event(false)]) {
+                    return false;
+                }
+                self.buttons.remove(&button);
                 true
             }
             Command::Wheel { steps, .. } => send(&[mouse(
@@ -359,14 +423,44 @@ impl Mouse {
                 keys.is_empty() || send(&keys)
             }
             Command::Key { value } => named_key(&value).is_some_and(|keys| send(&keys)),
+            Command::KeyEvent { vk, extended, down } => {
+                if !(1..=254).contains(&vk) {
+                    return false;
+                }
+                let id = (vk, extended);
+                if (down || self.keys.contains(&id)) && !send(&[physical_key(vk, extended, down)]) {
+                    return false;
+                }
+                if down {
+                    self.keys.insert(id);
+                } else {
+                    self.keys.remove(&id);
+                }
+                true
+            }
+            Command::Release => {
+                self.release();
+                self.buttons.is_empty() && self.keys.is_empty()
+            }
         }
     }
 }
 
-impl Drop for Mouse {
+impl Drop for RemoteInput {
     fn drop(&mut self) {
         self.release();
     }
+}
+
+fn physical_key(vk: u16, extended: bool, down: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS::default();
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if !down {
+        flags |= KEYEVENTF_KEYUP;
+    }
+    key(vk, 0, flags)
 }
 
 fn send(inputs: &[INPUT]) -> bool {
@@ -422,4 +516,49 @@ fn named_key(name: &str) -> Option<[INPUT; 2]> {
         key(code.0, 0, flags),
         key(code.0, 0, flags | KEYEVENTF_KEYUP),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+
+    #[test]
+    fn windows_key_preserves_both_edges_and_extended_flag() {
+        for down in [true, false] {
+            let json = serde_json::to_string(&Command::KeyEvent {
+                vk: VK_LWIN.0,
+                extended: true,
+                down,
+            })
+            .unwrap();
+            let Command::KeyEvent {
+                vk,
+                extended,
+                down: wire_down,
+            } = serde_json::from_str(&json).unwrap()
+            else {
+                panic!("Expected a key event")
+            };
+            assert_eq!(wire_down, down);
+            let input = physical_key(vk, extended, wire_down);
+            assert_eq!(input.r#type, INPUT_KEYBOARD);
+            let key = unsafe { input.Anonymous.ki };
+            assert_eq!(key.wVk, VK_LWIN);
+            assert!(key.dwFlags.contains(KEYEVENTF_EXTENDEDKEY));
+            assert_eq!(key.dwFlags.contains(KEYEVENTF_KEYUP), !down);
+        }
+    }
+
+    #[test]
+    fn android_pointer_events_default_to_the_left_button() {
+        let event: Command = serde_json::from_str(r#"{"type":"down","x":0.2,"y":0.6}"#).unwrap();
+        assert!(matches!(
+            event,
+            Command::Down {
+                button: Button::Left,
+                ..
+            }
+        ));
+    }
 }

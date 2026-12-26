@@ -1,5 +1,5 @@
 import { activity, amount, byId, button, makeSink, note, received, safeName } from "./transfers.js";
-import { drawCode, scanQr } from "./optical.js";
+import { drawCode } from "./optical-0229.js";
 
 const prefix = "MOLOPEER:";
 const packetBytes = 32 * 1024;
@@ -61,12 +61,12 @@ async function waitForBuffer(channel) {
   }
 }
 
-export function setupNearby(openSaved) {
+export function setupNearby(openSaved, showNearby) {
   const available = Boolean(window.RTCPeerConnection && window.isSecureContext && window.indexedDB);
   const status = byId("peer-status");
   let active;
   if (!available) {
-    byId("peer-create").disabled = byId("peer-scan").disabled = true;
+    byId("peer-create").disabled = true;
     byId("peer-form").hidden = true;
     note(byId("peer-note"), "Direct browser transfers require trusted HTTPS and local storage.");
     return;
@@ -204,6 +204,7 @@ export function setupNearby(openSaved) {
     return true;
   }
   byId("peer-create").onclick = async () => {
+    showNearby();
     const state = connect(), connection = state.connection;
     byId("peer-file").disabled = false;
     note(status, "Preparing invite…");
@@ -213,7 +214,6 @@ export function setupNearby(openSaved) {
       if (state === active) showCode(invite, "Show or send this invite to the other device, then use its answer.");
     } catch (error) { fail(state, error.message); }
   };
-  byId("peer-scan").onclick = () => scanQr("Scan nearby code", accept);
   byId("peer-form").onsubmit = async event => {
     event.preventDefault();
     try {
@@ -221,4 +221,5 @@ export function setupNearby(openSaved) {
       byId("peer-input").value = "";
     } catch (error) { note(status, error.message, true); }
   };
+  return accept;
 }

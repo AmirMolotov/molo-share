@@ -5,9 +5,10 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use molo_share_core::{
-    Entry, Transfer, local_inbox_link, local_link,
+    Entry, Transfer, local_link,
+    discovery::{self, Session},
     optical::Broadcast,
-    server::{self, Share},
+    server::{self, Share, SharedFile},
 };
 use rune::{
     El, FileDialogOptions, Pixels, TextEdit, TextStyle, Tx, Waker, col, row, spacer, text_input,
@@ -22,7 +23,13 @@ use std::{
 
 const PORT: u16 = 48732;
 
+enum DiscoveryResult {
+    Sessions(Vec<Session>),
+    Joined(String),
+}
+
 pub struct State {
+    pub generate_menu: bool,
     pub page: Page,
     pub notice: Option<(String, bool)>,
     pub dark_mode: bool,
@@ -36,6 +43,20 @@ pub struct State {
     remote_connected: bool,
     #[cfg(windows)]
     remote_diagnostics: Option<String>,
+    #[cfg(windows)]
+    remote_viewer: Option<crate::desktop_remote::viewer::Viewer>,
+    #[cfg(windows)]
+    scanned_remote: Option<mpsc::Receiver<String>>,
+    #[cfg(windows)]
+    scanner: Option<crate::desktop_web::EmbeddedPage>,
+    #[cfg(windows)]
+    camera_picker: bool,
+    #[cfg(windows)]
+    camera_query: Option<mpsc::Receiver<Result<Vec<String>>>>,
+    #[cfg(windows)]
+    cameras: Option<Result<Vec<String>>>,
+    #[cfg(windows)]
+    workspace_view: Option<crate::desktop_web::EmbeddedPage>,
     appearance: Option<PathBuf>,
     share: Option<Share>,
     config: Option<PathBuf>,
@@ -47,20 +68,27 @@ pub struct State {
     fps: u32,
     frame_bytes: u64,
     preparing: Option<mpsc::Receiver<Result<Broadcast>>>,
-    destination: TextEdit,
-    sending: Option<mpsc::Receiver<Result<String>>>,
+    sessions: Option<Vec<Session>>,
+    selected_session: Option<Session>,
+    share_password: TextEdit,
+    discovery_task: Option<mpsc::Receiver<Result<DiscoveryResult>>>,
+    saving_shared: Option<mpsc::Receiver<Result<String>>>,
     waker: Option<Waker>,
 
     activity: Vec<Transfer>,
     connected_devices: Vec<String>,
     inbox: Vec<Entry>,
+    shared_files: Vec<SharedFile>,
     inbox_menu: Option<(String, rune::PointerPress)>,
+    pub direct_notice: Option<SharedFile>,
+    direct_files: Vec<SharedFile>,
     next_activity: f64,
 }
 
 impl State {
     pub fn new() -> Self {
         let mut state = Self {
+            generate_menu: false,
             page: Page::Connect,
             notice: None,
             dark_mode: false,
@@ -74,6 +102,20 @@ impl State {
             remote_connected: false,
             #[cfg(windows)]
             remote_diagnostics: None,
+            #[cfg(windows)]
+            remote_viewer: None,
+            #[cfg(windows)]
+            scanned_remote: None,
+            #[cfg(windows)]
+            scanner: None,
+            #[cfg(windows)]
+            camera_picker: false,
+            #[cfg(windows)]
+            camera_query: None,
+            #[cfg(windows)]
+            cameras: None,
+            #[cfg(windows)]
+            workspace_view: None,
             appearance: None,
             share: None,
             config: None,
@@ -85,14 +127,20 @@ impl State {
             fps: 6,
             frame_bytes: playback::DEFAULT_FRAME_BYTES,
             preparing: None,
-            destination: TextEdit::new(""),
-            sending: None,
+            sessions: None,
+            selected_session: None,
+            share_password: TextEdit::new("").secure(),
+            discovery_task: None,
+            saving_shared: None,
             waker: None,
 
             activity: Vec::new(),
             connected_devices: Vec::new(),
             inbox: Vec::new(),
+            shared_files: Vec::new(),
             inbox_menu: None,
+            direct_notice: None,
+            direct_files: Vec::new(),
             next_activity: 0.0,
         };
         if let Err(error) = state.restore() {
@@ -111,12 +159,17 @@ impl State {
         let appearance = data.join("appearance");
         self.dark_mode = fs::read_to_string(&appearance).is_ok_and(|value| value.trim() == "dark");
         self.appearance = Some(appearance);
+        self.config = Some(config.clone());
+        self.refresh_inbox();
         #[cfg(windows)]
         let thumbnails: Option<server::ThumbnailProvider> = Some(crate::desktop_thumbnail::network_thumbnail);
         #[cfg(not(windows))]
         let thumbnails = None;
-        self.share = Some(Share::start_with_thumbnails(data.join("Inbox"), PORT, thumbnails)?);
-        self.config = Some(config.clone());
+        let share = Share::start_with_thumbnails(data.join("Inbox"), PORT, thumbnails)?;
+        #[cfg(windows)]
+        share.set_browser_remote(crate::desktop_remote::RemoteSession::browser_handler(None));
+        let discovery = share.enable_discovery("Windows PC");
+        self.share = Some(share);
         match fs::read(&config) {
             Ok(saved) => {
                 let folder: PathBuf = serde_json::from_slice(&saved)?;
@@ -134,6 +187,7 @@ impl State {
         self.refresh_link()?;
         self.load(String::new());
         self.refresh_inbox();
+        discovery.context("This PC could not advertise its share on the local network")?;
         Ok(())
     }
 
@@ -141,10 +195,28 @@ impl State {
         self.notice = Some((error.to_string(), true));
     }
 
+    fn discover(&mut self, task: impl FnOnce() -> Result<DiscoveryResult> + Send + 'static) {
+        let (send, receive) = mpsc::channel();
+        let waker = self.waker.clone();
+        self.notice = None;
+        self.discovery_task = Some(receive);
+        std::thread::spawn(move || {
+            let _ = send.send(task());
+            if let Some(waker) = waker {
+                waker();
+            }
+        });
+    }
+
     fn refresh_link(&mut self) -> Result<()> {
         let link = self.share.as_ref().and_then(Share::link);
         if self.link != link {
-            self.pairing = link.as_deref().map(qr_pixels).transpose()?;
+            self.pairing = link.as_deref()
+                .map(|link| {
+                    let canonical = local_link(link);
+                    qr_pixels(canonical.as_ref().map_or(link, |url| url.as_str()))
+                })
+                .transpose()?;
             self.link = link;
         }
         Ok(())
@@ -165,19 +237,27 @@ impl State {
     }
 
     fn refresh_inbox(&mut self) {
-        if let Some(share) = &self.share
-            && let Ok(mut entries) = server::list(&share.inbox, "")
+        if let Some(inbox) = self.inbox_directory()
+            && let Ok(mut entries) = server::list(&inbox, "")
         {
             entries.retain(|entry| !entry.directory);
             entries.sort_by_cached_key(|entry| {
                 std::cmp::Reverse(
-                    fs::metadata(share.inbox.join(&entry.path))
+                    fs::metadata(inbox.join(&entry.path))
                         .and_then(|meta| meta.modified())
                         .ok(),
                 )
             });
             self.inbox = entries;
         }
+    }
+
+    fn inbox_directory(&self) -> Option<PathBuf> {
+        if let Some(share) = &self.share {
+            return Some(share.inbox.clone());
+        }
+        self.config.as_deref().and_then(Path::parent)
+            .and_then(|path| path.join("Inbox").canonicalize().ok())
     }
 
     fn open_inbox_file(&mut self, path: &str) {
@@ -187,8 +267,8 @@ impl State {
     }
 
     fn inbox_file(&self, path: &str) -> Result<PathBuf> {
-        let share = self.share.as_ref().context("The inbox is unavailable")?;
-        let file = server::resolve(&share.inbox, path).context("This received file is unavailable")?;
+        let inbox = self.inbox_directory().context("The inbox is unavailable")?;
+        let file = server::resolve(&inbox, path).context("This received file is unavailable")?;
         ensure!(file.is_file(), "This received file is unavailable");
         Ok(file)
     }
@@ -337,7 +417,12 @@ fn open_transfer_file(path: &Path) -> std::io::Result<fs::File> {
 
 pub fn setup(state: &mut State, waker: Waker) {
     #[cfg(windows)]
-    state.gallery_previews.start(waker.clone());
+    {
+        state.gallery_previews.start(waker.clone());
+        if !cfg!(debug_assertions) && let Err(error) = crate::desktop_links::register() {
+            eprintln!("Molo Share could not register Remote Control links: {error}");
+        }
+    }
     state.waker = Some(waker);
 }
 
@@ -358,12 +443,77 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
         }
         _ => false,
     };
+    if let Some(result) = state.discovery_task.as_ref().map(mpsc::Receiver::try_recv)
+        && !matches!(result, Err(mpsc::TryRecvError::Empty))
+    {
+        state.discovery_task = None;
+        match result {
+            Ok(Ok(DiscoveryResult::Sessions(sessions))) => state.sessions = Some(sessions),
+            Ok(Ok(DiscoveryResult::Joined(link))) => {
+                if let Err(error) = open::that(link) {
+                    state.problem(format!("Could not open the share in your browser. {error}"));
+                } else {
+                    state.selected_session = None;
+                }
+            }
+            Ok(Err(error)) => state.problem(error),
+            Err(_) => state.problem("The network action ended. Try again."),
+        }
+        updated = true;
+    }
     updated |= expire_gallery_letter(state);
     #[cfg(windows)]
     {
+        if let Some(result) = state.camera_query.as_ref().map(mpsc::Receiver::try_recv)
+            && !matches!(result, Err(mpsc::TryRecvError::Empty))
+        {
+            state.camera_query = None;
+            state.cameras = Some(result.unwrap_or_else(|_| Err(anyhow::anyhow!("Could not list cameras."))));
+            updated = true;
+        }
+        if let Some(scanner) = &mut state.scanner {
+            match scanner.poll(state.waker.clone()) {
+                Ok(true) => tx.wake_at_key(rune::WakeKey::new(5), now + 0.1),
+                result => {
+                    close_scanner(state, tx);
+                    if let Err(error) = result {
+                        state.problem(error);
+                    }
+                    updated = true;
+                }
+            }
+        }
+        if let Some(view) = &mut state.workspace_view {
+            match view.poll(state.waker.clone()) {
+                Ok(true) => tx.wake_at_key(rune::WakeKey::new(6), now + 0.1),
+                result => {
+                    close_workspace(state, tx);
+                    if let Err(error) = result {
+                        state.problem(error);
+                    }
+                    updated = true;
+                }
+            }
+        }
+        match state.scanned_remote.as_ref().map(mpsc::Receiver::try_recv) {
+            Some(Ok(code)) => {
+                close_scanner(state, tx);
+                open_remote_viewer(state, &code);
+                updated = true;
+            }
+            Some(Err(mpsc::TryRecvError::Disconnected)) => state.scanned_remote = None,
+            _ => {}
+        }
         updated |= state.gallery_previews.poll();
         if state.remote.as_ref().is_some_and(|session| session.ended()) {
             state.remote_diagnostics = state.remote.take().map(|session| session.diagnostics());
+            updated = true;
+        }
+        if let Some(message) = state.remote_viewer.as_ref().and_then(|viewer| viewer.ended()) {
+            state.remote_viewer = None;
+            if !message.is_empty() {
+                state.problem(message);
+            }
             updated = true;
         }
         let connected = state.remote.as_ref().is_some_and(|session| session.connected());
@@ -372,19 +522,22 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             updated = true;
         }
     }
-    if let Some(result) = state.sending.as_ref().map(mpsc::Receiver::try_recv) {
+    if let Some(result) = state.saving_shared.as_ref().map(mpsc::Receiver::try_recv) {
         match result {
             Ok(result) => {
-                state.sending = None;
+                state.saving_shared = None;
                 match result {
-                    Ok(name) => state.notice = Some((format!("Sent {name}."), false)),
+                    Ok(name) => {
+                        state.refresh_inbox();
+                        state.notice = Some((format!("Saved {name} to the inbox."), false));
+                    }
                     Err(error) => state.problem(error),
                 }
                 updated = true;
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                state.sending = None;
-                state.problem("The transfer stopped. Choose the file again to retry.");
+                state.saving_shared = None;
+                state.problem("The save stopped. Try saving the file again.");
                 updated = true;
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -393,6 +546,21 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     if now >= state.next_activity {
         state.next_activity = now + 0.4;
         if let Some(share) = &state.share {
+            let direct = share.host_direct_files();
+            if direct != state.direct_files {
+                if let Some(file) = direct.iter().find(|file| !state.direct_files.iter().any(|old| old.id == file.id)) {
+                    state.direct_notice = Some(file.clone());
+                } else if direct.is_empty() {
+                    state.direct_notice = None;
+                }
+                state.direct_files = direct;
+                updated = true;
+            }
+            let shared = share.shared_workspace_files();
+            if shared != state.shared_files {
+                state.shared_files = shared;
+                updated = true;
+            }
             let devices = share.connected_devices();
             if devices != state.connected_devices {
                 state.connected_devices = devices;
@@ -434,6 +602,23 @@ pub fn on_key(state: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if key.key == rune::Key::Escape && state.inbox_menu.take().is_some() {
         return true;
     }
+    if key.key == rune::Key::Escape && std::mem::take(&mut state.generate_menu) {
+        return true;
+    }
+    #[cfg(windows)]
+    if key.key == rune::Key::Escape && std::mem::take(&mut state.camera_picker) {
+        return true;
+    }
+    #[cfg(windows)]
+    if key.key == rune::Key::Escape && state.scanner.is_some() {
+        close_scanner(state, tx);
+        return true;
+    }
+    #[cfg(windows)]
+    if key.key == rune::Key::Escape && state.workspace_view.is_some() {
+        close_workspace(state, tx);
+        return true;
+    }
     if key.key == rune::Key::Escape && state.page != Page::Connect {
         state.page = Page::Connect;
         tx.instant();
@@ -454,6 +639,29 @@ pub fn status(state: &State) -> (&'static str, bool) {
         ("Waiting for a network", false)
     } else {
         ("Sharing off", false)
+    }
+}
+
+pub fn party_name(state: &State) -> Option<String> {
+    let folder = state.share.as_ref()?.folder()?;
+    let name = folder.file_name().and_then(|name| name.to_str()).unwrap_or("Party files");
+    Some(if name == "Party files" { "Party created".into() } else { format!("Party · {name}") })
+}
+
+pub fn disconnect_party(state: &mut State, tx: &mut Tx) {
+    match state.change_folder(None) {
+        Ok(()) => {
+            state.connected_devices.clear();
+            state.shared_files.clear();
+            state.direct_notice = None;
+            state.direct_files.clear();
+            if state.page == Page::PartyQr {
+                state.page = Page::Connect;
+                tx.instant();
+                tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+            }
+        }
+        Err(error) => state.problem(error),
     }
 }
 
@@ -505,11 +713,20 @@ fn choose_file(_: &mut State, tx: &mut Tx) {
 pub fn content(state: &State, workspace: Workspace) -> El {
     match state.page {
         Page::Files => files(state, workspace),
-        Page::Offline => connect_subpage(offline(state, workspace.compact(), workspace.scale)),
+        Page::PartyQr => generate_subpage(pairing(state, workspace, true)),
+        #[cfg(windows)]
+        Page::RemoteQr => generate_subpage(remote_card(state)),
+        Page::Offline => generate_subpage(offline(state, workspace.compact(), workspace.scale)),
         Page::Connect => connect(state, workspace),
         Page::Transfers => connect_subpage(inbox(state)),
         Page::Preferences => preferences(state),
     }
+}
+
+fn generate_subpage(content: El) -> El {
+    col().w_full().gap(12.0)
+        .child(qr_tabs(true, scan_qr, open_generate_qr))
+        .child(content)
 }
 
 fn connect_subpage(content: El) -> El {
@@ -531,7 +748,31 @@ fn begin_remote(state: &mut State, _: &mut Tx) {
         crate::desktop_remote::RemoteSession::start(host, waker)
     })();
     match result {
-        Ok(session) => { state.notice = None; state.remote = Some(session); }
+        Ok(session) => {
+            if let Some(share) = &state.share {
+                share.set_browser_remote(crate::desktop_remote::RemoteSession::browser_handler(Some(&session)));
+            }
+            state.notice = None;
+            state.remote = Some(session);
+        }
+        Err(error) => state.problem(error),
+    }
+}
+
+#[cfg(windows)]
+fn open_remote_viewer(state: &mut State, code: &str) {
+    let result = (|| {
+        let pairing = crate::desktop_remote::viewer::Pairing::parse(code.trim())?;
+        ensure!(state.remote.as_ref().is_none_or(|session| !pairing.matches(&session.code)),
+            "Use a code from another PC.");
+        let waker = state.waker.clone().context("Remote Control is still starting.")?;
+        crate::desktop_remote::viewer::Viewer::open(pairing, waker)
+    })();
+    match result {
+        Ok(viewer) => {
+            state.remote_viewer = Some(viewer);
+            state.notice = None;
+        }
         Err(error) => state.problem(error),
     }
 }
@@ -568,158 +809,374 @@ fn remote_card(state: &State) -> El {
             } else {
                 col()
             }));
-    let Some(session) = &state.remote else {
-        return card
-            .child(body("Let a nearby Android device view and control this PC."))
-            .child(button("start-remote", "Show Remote Control QR", "scan", true, begin_remote));
-    };
-    if state.remote_connected {
-        card.child(body(format!("{} connected", session.device_name())))
-    } else {
-        card.child(body("On Android, open Connect and scan this code. It expires in 3 minutes."))
-            .child(playback::qr_view("remote-qr", &session.qr, 184.0, "One-time Remote Control pairing QR"))
-            .child(button("cancel-remote", "Cancel pairing", "close", false, |state, _| state.remote = None))
+    match &state.remote {
+        None => card
+            .child(body("Let a nearby Windows or Android device control this PC."))
+            .child(button("start-remote", "Create code", "qr", true, begin_remote)),
+        Some(session) if state.remote_connected => {
+            card.child(body(format!("{} connected", session.device_name())))
+        }
+        Some(session) => {
+            let mut active = card
+                .child(body("Scan the QR or open the link on the other device. Both expire in 3 minutes."))
+                .child(playback::qr_view("remote-qr", &session.qr, 184.0, "One-time Remote Control pairing QR"));
+            if let Some(link) = state.share.as_ref().and_then(Share::origin)
+                .and_then(|origin| url::Url::parse(&origin).ok())
+            {
+                let mut link = link;
+                link.set_path("/app/");
+                link.set_query(Some("remote=1"));
+                let code = url::form_urlencoded::Serializer::new(String::new())
+                    .append_pair("code", &session.code).finish();
+                link.set_fragment(Some(&code));
+                let link = link.to_string();
+                active = active.child(label("Remote Control link", 13.0, ink()))
+                    .child(body(link.clone()))
+                    .child(button("copy-remote-link", "Copy Remote Control link", "copy", false, move |state, tx| {
+                        tx.copy(link.clone());
+                        state.notice = Some(("Remote Control link copied.".into(), false));
+                    }));
+            }
+            active.child(button("cancel-remote", "Cancel pairing", "stop", false, |state, _| state.remote = None))
+        }
     }
 }
 
 fn connect(state: &State, workspace: Workspace) -> El {
-    let receive = panel()
-        .padding(14.0)
-        .gap(8.0)
-        .fill(accent_surface())
-        .child(label("Receive on this PC", 18.0, ink()))
-        .child(body(
-            "Send this inbox link to a phone or PC on your network.",
-        ))
-        .child(button(
-            "copy-inbox-link",
-            "Copy inbox link",
-            "copy",
-            true,
-            |state, tx| {
-                if let Some(link) = state.share.as_ref().and_then(Share::inbox_link) {
-                    tx.copy(link);
-                    state.notice = Some(("Inbox link copied.".into(), false));
-                } else {
-                    state.problem("Connect this PC to your local network to create an inbox link.");
-                }
-            },
-        ));
-    let mut send = panel()
-        .padding(14.0)
-        .gap(8.0)
-        .child(label("Send to another PC", 18.0, ink()))
-        .child(
-            text_input(&state.destination, TextStyle::new(14.0, 400.0))
-                .key("inbox-address")
-                .single_line()
-                .w_full()
-                .padding(9.0)
-                .radius(11.0)
-                .fill(paper())
-                .color(ink())
-                .placeholder("Paste the other PC’s inbox link", muted())
-                .label("Destination inbox link")
-                .on_edit(|state: &mut State| &mut state.destination),
-        );
-    if state.sending.is_some() {
-        send = send.child(body("Sending file…"));
-    } else {
-        send = send.child(button(
-            "send-to-pc",
-            "Choose file to send",
-            "upload",
-            true,
-            choose_remote_file,
-        ));
-    }
-    let cards = if workspace.compact() {
-        col().w_full().gap(10.0).child(receive).child(send)
-    } else {
-        row()
-            .w_full()
-            .gap(10.0)
-            .child(receive.w(0.0).grow(1.0))
-            .child(send.w(0.0).grow(1.0))
-    };
-    let tools = row().w_full().gap(7.0).flex_wrap()
-        .child(button("offline", "Offline QR", "qr", false, |state, tx| {
-            state.page = Page::Offline;
-            tx.scroll_to_instant("content-scroll", 0.0, 0.0);
-        }))
-        .child(button("transfers", "Inbox", "inbox", false, |state, tx| {
-            state.refresh_inbox();
-            state.page = Page::Transfers;
-            tx.scroll_to_instant("content-scroll", 0.0, 0.0);
-        }));
-    let pairing = pairing(state);
-    #[cfg(windows)]
-    let pairing = if workspace.compact() {
-        col().w_full().gap(10.0).child(pairing).child(remote_card(state))
-    } else {
-        row().w_full().gap(10.0).child(pairing.w(0.0).grow(1.0))
-            .child(remote_card(state).w(0.0).grow(1.0))
-    };
     col()
         .w_full()
         .gap(12.0)
         .child(heading(
             "Connect",
-            "Pair and share with devices on your local network.",
+            "Connect to devices on the same Wi-Fi or hotspot.",
         ))
-        .child(pairing)
-        .child(tools)
-        .child(cards)
+        .child(qr_tabs(false, scan_qr, open_generate_qr))
+        .child(pairing(state, workspace, false))
+        .child(button("open-workspaces", "Workspaces", "wifi", false, open_workspace))
+        .child(network_sessions(state))
 }
 
+#[cfg(windows)]
+fn scan_qr(state: &mut State, tx: &mut Tx) {
+    if state.scanner.is_some() {
+        return;
+    }
+    state.camera_picker = true;
+    tx.focus("scan-photo", false);
+    if state.camera_query.is_some() {
+        return;
+    }
+    let (send, receive) = mpsc::channel();
+    let waker = state.waker.clone();
+    state.cameras = None;
+    state.camera_query = Some(receive);
+    std::thread::spawn(move || {
+        let _ = send.send(crate::desktop_web::webcams());
+        if let Some(waker) = waker {
+            waker();
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn scan_qr(state: &mut State, _: &mut Tx) {
+    launch_scanner(state, None, false);
+}
+
+fn launch_scanner(state: &mut State, camera: Option<&str>, photo_only: bool) {
+    let Some(share) = &state.share else {
+        state.problem("The local scanner is unavailable. Restart Molo Share and try again.");
+        return;
+    };
+    #[cfg(windows)]
+    let mut address = {
+        if state.scanner.is_some() {
+            return;
+        }
+        let (send, receive) = mpsc::channel();
+        let waker = state.waker.clone();
+        state.scanned_remote = Some(receive);
+        share.open_desktop_scanner(move |code| {
+            if send.send(code).is_ok() && let Some(waker) = waker {
+                waker();
+            }
+        })
+    };
+    #[cfg(not(windows))]
+    let mut address = format!("http://127.0.0.1:{}/app/?scan=1#", share.port);
+    #[cfg(windows)]
+    address.push_str(if state.dark_mode { "&theme=dark" } else { "&theme=light" });
+    if photo_only {
+        address.push_str("&photo=1");
+    } else if let Some(camera) = camera {
+        address.push_str("&camera=");
+        address.extend(url::form_urlencoded::byte_serialize(camera.as_bytes()));
+    }
+    #[cfg(windows)]
+    {
+        match web_data(state) {
+            Ok(data) => {
+                state.notice = None;
+                state.scanner = Some(crate::desktop_web::EmbeddedPage::new(address, data));
+            }
+            Err(error) => {
+                share.close_desktop_scanner();
+                state.scanned_remote = None;
+                state.problem(error);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    if let Err(error) = open_web_window(state, address) {
+        state.problem(format!("Could not open the camera. {error}"));
+    }
+}
+
+#[cfg(windows)]
+fn close_scanner(state: &mut State, tx: &mut Tx) {
+    state.scanner = None;
+    state.scanned_remote = None;
+    if let Some(share) = &state.share {
+        share.close_desktop_scanner();
+    }
+    tx.focus("scan-qr", false);
+}
+
+#[cfg(windows)]
+pub fn scanner_view(state: &State, [top, right, bottom, left]: [f32; 4]) -> Option<El> {
+    let scanner = state.scanner.as_ref()?;
+    Some(col().key("desktop-scanner").w_full().h_full().fill(paper())
+        .pt(top).pr(right).pb(bottom).pl(left)
+        .child(row().w_full().h(56.0).center_y().px(14.0).gap(12.0).fill(surface())
+            .child(button("scanner-back", "Back", "", false, close_scanner).w(84.0))
+            .child(label("Scan QR", 18.0, ink())))
+        .child(col().key("scanner-webview").w_full().grow(1.0).min_h(0.0).center()
+            .native_view(&scanner.slot)
+            .child(body("Opening scanner…"))))
+}
+
+#[cfg(windows)]
+pub fn camera_menu(state: &State, view: El) -> El {
+    if !state.camera_picker {
+        return view;
+    }
+    let mut menu = panel().key("webcam-picker").role("menu")
+        .anchored_fit("scan-qr", rune::Side::Bottom, rune::Align::Start, 6.0)
+        .modal(true, |state: &mut State| state.camera_picker = false)
+        .w(300.0).padding(10.0).gap(6.0).fill(surface()).border(1.0, outline())
+        .child(label("Choose a webcam", 16.0, ink()));
+    match &state.cameras {
+        Some(Ok(cameras)) if !cameras.is_empty() => {
+            for (index, camera) in cameras.iter().cloned().enumerate() {
+                menu = menu.child(bounded_menu_button(format!("webcam-{index}"), camera.clone(), "video", move |state, _| {
+                    state.camera_picker = false;
+                    launch_scanner(state, Some(&camera), false);
+                }));
+            }
+        }
+        Some(Ok(_)) => menu = menu.child(body("No webcams found.")),
+        Some(Err(error)) => menu = menu.child(body(error.to_string())),
+        None => menu = menu.child(body("Finding webcams…")),
+    }
+    view.child(menu.child(bounded_menu_button("scan-photo", "Scan from a photo", "photo", |state, _| {
+        state.camera_picker = false;
+        launch_scanner(state, None, true);
+    })))
+}
+
+fn open_workspace(state: &mut State, _: &mut Tx) {
+    if let Err(error) = show_workspace(state, None) {
+        state.problem(error);
+    }
+}
+
+pub fn open_direct_notice(state: &mut State, _: &mut Tx) {
+    let Some(file) = state.direct_notice.as_ref().map(|file| file.id.clone()) else {
+        return;
+    };
+    match show_workspace(state, Some(&file)) {
+        Ok(()) => state.direct_notice = None,
+        Err(error) => state.problem(error),
+    }
+}
+
+pub fn direct_notice_text(state: &State) -> Option<String> {
+    let file = state.direct_notice.as_ref()?;
+    Some(format!("{} sent you {}", file.sender, file.name))
+}
+
+pub fn dismiss_direct_notice(state: &mut State, _: &mut Tx) {
+    state.direct_notice = None;
+}
+
+fn show_workspace(state: &mut State, file: Option<&str>) -> Result<()> {
+    let address = state.share.as_ref().and_then(Share::host_workspace_url)
+        .context("Start a sharing party to open its workspaces.")?;
+    let mut address = url::Url::parse(&address)?;
+    let mut fragment = address.fragment().unwrap_or_default().to_owned();
+    if let Some(file) = file {
+        fragment.push_str("&direct-file=");
+        fragment.extend(url::form_urlencoded::byte_serialize(file.as_bytes()));
+    }
+    #[cfg(windows)]
+    {
+        address.query_pairs_mut().append_pair("embedded", "1");
+        fragment.push_str(if state.dark_mode { "&theme=dark" } else { "&theme=light" });
+        address.set_fragment(Some(&fragment));
+        state.workspace_view = Some(crate::desktop_web::EmbeddedPage::new(address.into(), web_data(state)?));
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        address.set_fragment(Some(&fragment));
+        open_web_window(state, address.into())
+    }
+}
+
+#[cfg(windows)]
+fn close_workspace(state: &mut State, tx: &mut Tx) {
+    state.workspace_view = None;
+    tx.focus("open-workspaces", false);
+}
+
+#[cfg(windows)]
+pub fn workspace_view(state: &State, [top, right, bottom, left]: [f32; 4]) -> Option<El> {
+    let workspace = state.workspace_view.as_ref()?;
+    Some(col().key("desktop-workspace").w_full().h_full().fill(paper())
+        .pt(top).pr(right).pb(bottom).pl(left)
+        .child(row().w_full().h(56.0).center_y().px(14.0).gap(12.0).fill(surface())
+            .child(button("workspace-back", "Back", "back", false, close_workspace))
+            .child(label("Workspaces", 18.0, ink())))
+        .child(col().key("workspace-webview").w_full().grow(1.0).min_h(0.0).center()
+            .native_view(&workspace.slot)
+            .child(body("Opening Workspaces…"))))
+}
+
+#[cfg(windows)]
+fn web_data(state: &State) -> Result<PathBuf> {
+    Ok(state.config.as_deref().and_then(Path::parent)
+        .context("Molo Share application data is unavailable")?.join("WebView"))
+}
+
+#[cfg(not(windows))]
+fn open_web_window(_: &mut State, address: String) -> Result<()> {
+    Ok(open::that(address)?)
+}
+
+fn network_sessions(state: &State) -> El {
+    let mut card = panel().child(label("Join a nearby party", 18.0, ink()));
+    if state.discovery_task.is_some() {
+        return card.child(body(if state.selected_session.is_some() {
+            "Connecting…"
+        } else {
+            "Scanning the local network…"
+        }));
+    }
+    card = card.child(button("scan-network", "Scan network", "scan", true, |state, _| {
+        state.sessions = None;
+        state.selected_session = None;
+        state.share_password = TextEdit::new("").secure();
+        state.discover(|| discovery::scan().map(DiscoveryResult::Sessions));
+    }));
+    if let Some(session) = &state.selected_session {
+        let session = session.clone();
+        return card
+            .child(body(format!("{} · {}", session.name, session.address)))
+            .child(
+                text_input(&state.share_password, TextStyle::new(14.0, 400.0))
+                    .key("share-password")
+                    .single_line()
+                    .w_full()
+                    .padding(9.0)
+                    .radius(11.0)
+                    .fill(paper())
+                    .color(ink())
+                    .placeholder("Code shown on the sharing device", muted())
+                    .label("Join code")
+                    .on_edit(|state: &mut State| &mut state.share_password),
+            )
+            .child(row().w_full().gap(6.0).flex_wrap()
+                .child(button("join-share", "Join party", "folder", true, move |state, _| {
+                    let password = state.share_password.text.trim().to_owned();
+                    let short = password.len() == 8 && password.bytes()
+                        .all(|byte| matches!(byte.to_ascii_uppercase(), b'2'..=b'9' | b'A'..=b'H' | b'J'..=b'N' | b'P'..=b'Z'));
+                    let legacy = password.len() == 12 && password.bytes().all(|byte| byte.is_ascii_hexdigit());
+                    if !short && !legacy {
+                        state.problem("Enter the join code shown on the sharing device.");
+                        return;
+                    }
+                    state.share_password = TextEdit::new("").secure();
+                    let address = session.address;
+                    state.discover(move || join_share(address, &password).map(DiscoveryResult::Joined));
+                }))
+                .child(button("cancel-join", "Back to results", "back", false, |state, _| {
+                    state.selected_session = None;
+                    state.share_password = TextEdit::new("").secure();
+                    state.notice = None;
+                })));
+    }
+    if let Some(sessions) = &state.sessions {
+        if sessions.is_empty() {
+            card = card.child(body("No parties found. Ask the host to start sharing, then scan again."));
+        }
+        for session in sessions {
+            let session = session.clone();
+            card = card.child(button(
+                format!("join-{}", session.address),
+                format!("{} · {}", session.name, session.address),
+                "folder",
+                false,
+                move |state, tx| {
+                    state.selected_session = Some(session.clone());
+                    state.notice = None;
+                    tx.focus("share-password", true);
+                },
+            ));
+        }
+    }
+    card
+}
+
+fn join_share(address: std::net::SocketAddrV4, password: &str) -> Result<String> {
+    let origin = format!("http://{address}");
+    let agent = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(5)))
+        .build()
+        .new_agent();
+    let mut response = match agent
+        .post(format!("{origin}/discovery/join"))
+        .header("Content-Type", "application/octet-stream")
+        .send(password.as_bytes())
+    {
+        Ok(response) if response.status().as_u16() == 200 => response,
+        Err(ureq::Error::StatusCode(403)) => anyhow::bail!("Incorrect join code."),
+        _ => anyhow::bail!("Could not open this share. Check that sharing is on and scan again."),
+    };
+    let path = response.body_mut().with_config().limit(64).read_to_string()?;
+    let link = format!("{origin}{path}");
+    ensure!(path.starts_with("/s/") && local_link(&link).is_some(), "The device returned an invalid share link.");
+    Ok(link)
+}
+
+#[cfg(test)]
 fn upload_address(value: &str) -> Option<String> {
-    let mut url = local_inbox_link(value.trim()).or_else(|| local_link(value.trim()))?;
+    let value = value.trim();
+    let with_scheme;
+    let value = if value.contains("://") {
+        value
+    } else {
+        with_scheme = format!("http://{value}");
+        &with_scheme
+    };
+    let mut url = molo_share_core::local_inbox_link(value).or_else(|| local_link(value))?;
     let path = format!("{}/upload", url.path().trim_end_matches('/'));
     url.set_path(&path);
     Some(url.into())
 }
 
-fn choose_remote_file(state: &mut State, tx: &mut Tx) {
-    if state.sending.is_some() {
-        return;
-    }
-    let Some(address) = upload_address(&state.destination.text) else {
-        state.problem("Paste the inbox link from the other PC first.");
-        tx.focus("inbox-address", true);
-        return;
-    };
-    let options = FileDialogOptions {
-        title: "Choose a file to send".into(),
-        ..FileDialogOptions::default()
-    };
-    tx.open_file(options, move |state: &mut State, answer, _| match answer {
-        Ok(Some(path)) => {
-            if let Err(error) = send_file(state, address, path) {
-                state.problem(error);
-            }
-        }
-        Ok(None) => {}
-        Err(error) => state.problem(error),
-    });
-}
-
-fn send_file(state: &mut State, address: String, path: PathBuf) -> Result<()> {
-    let (send, receive) = mpsc::channel();
-    let wake = state.waker.clone();
-    std::thread::Builder::new()
-        .name("molo-send-file".into())
-        .spawn(move || {
-            let result = upload_file(&address, &path);
-            let _ = send.send(result);
-            if let Some(wake) = wake {
-                wake();
-            }
-        })?;
-    state.sending = Some(receive);
-    state.notice = None;
-    Ok(())
-}
-
+#[cfg(test)]
 fn upload_file(address: &str, path: &Path) -> Result<String> {
     let name = path
         .file_name()
@@ -773,7 +1230,7 @@ fn inbox(state: &State) -> El {
                 .w_full()
                 .center_y()
                 .gap(8.0)
-                .child(label("Inbox", 27.0, ink()))
+                .child(label("Transfers", 27.0, ink()))
                 .child(spacer())
                 .child(icon_button(
                     "refresh-inbox",
@@ -787,17 +1244,61 @@ fn inbox(state: &State) -> El {
                     "open",
                     |state, _| {
                         let result = state
-                            .share
-                            .as_ref()
+                            .inbox_directory()
                             .context("The inbox is unavailable")
-                            .and_then(|share| open::that(&share.inbox).map_err(Into::into));
+                            .and_then(|inbox| open::that(inbox).map_err(Into::into));
                         if let Err(error) = result {
                             state.problem(error);
                         }
                     },
                 )),
         )
+        .child(shared_files_panel(state))
+        .child(label("Saved and received", 18.0, ink()))
         .child(list)
+}
+
+fn shared_files_panel(state: &State) -> El {
+    let mut panel = panel().padding(10.0).gap(6.0).child(label("Shared in the party", 18.0, ink()));
+    if state.shared_files.is_empty() {
+        panel = panel.child(body("Files shared with everyone appear here."));
+    }
+    for file in &state.shared_files {
+        panel = panel.child(shared_file_row("transfers", file));
+    }
+    panel
+}
+
+fn shared_file_row(prefix: &str, file: &SharedFile) -> El {
+    let id = file.id.clone();
+    row().w_full().gap(6.0).center_y().key(format!("{prefix}-shared-{id}"))
+        .child(col().w(0.0).grow(1.0).min_w(0.0)
+            .child(label(&file.name, 13.0, ink()).truncate())
+            .child(label(format!("{} · {}", file.sender, data_amount(file.bytes)), 11.0, muted()).truncate()))
+        .child(icon_button(format!("{prefix}-save-shared-{id}"), format!("Save {}", file.name), "download", move |state, _| {
+            if state.saving_shared.is_some() {
+                state.problem("A shared file is already being saved.");
+                return;
+            }
+            if let Some(share) = state.share.clone() {
+                let id = id.clone();
+                let waker = state.waker.clone();
+                let (send, receive) = mpsc::channel();
+                state.saving_shared = Some(receive);
+                std::thread::spawn(move || {
+                    let _ = send.send(share.save_shared_workspace_file(&id));
+                    if let Some(waker) = waker {
+                        waker();
+                    }
+                });
+            }
+        }))
+}
+
+fn show_transfers(state: &mut State, tx: &mut Tx) {
+    state.refresh_inbox();
+    state.page = Page::Transfers;
+    tx.scroll_to_instant("content-scroll", 0.0, 0.0);
 }
 
 pub fn activity(state: &State, compact: bool) -> El {
@@ -809,11 +1310,7 @@ pub fn activity(state: &State, compact: bool) -> El {
             .child(label("Activity", 13.0, ink()))
             .child(spacer())
             .child(
-                icon_button("activity-inbox", "Show inbox", "inbox", |state, tx| {
-                    state.refresh_inbox();
-                    state.page = Page::Transfers;
-                    tx.scroll_to_instant("content-scroll", 0.0, 0.0);
-                })
+                icon_button("activity-inbox", "Show transfers", "inbox", show_transfers)
                 .size(34.0, 34.0),
             ),
     );
@@ -821,10 +1318,13 @@ pub fn activity(state: &State, compact: bool) -> El {
     for item in active.take(if compact { 1 } else { 3 }) {
         card = card.child(transfer_progress(item));
     }
+    for file in state.shared_files.iter().take(if compact { 1 } else { 3 }) {
+        card = card.child(shared_file_row("activity", file));
+    }
     for entry in state.inbox.iter().take(if compact { 1 } else { 4 }) {
         card = card.child(received_row("recent", entry));
     }
-    if state.inbox.is_empty() && state.activity.is_empty() {
+    if state.inbox.is_empty() && state.activity.is_empty() && state.shared_files.is_empty() {
         card = card.child(label("No incoming files yet", 11.0, muted()));
     }
     card
@@ -887,54 +1387,81 @@ fn reveal_received(path: &Path) -> Result<()> {
     Ok(open::that(path.parent().context("The inbox is unavailable")?)?)
 }
 
-fn pairing(state: &State) -> El {
-    let mut card = panel()
-        .fill(accent_surface())
-        .child(label("Connect a device", 22.0, ink()));
-    if let (Some(link), Some(qr)) = (state.link.as_ref(), state.pairing.as_ref()) {
-        if !state.connected_devices.is_empty() {
-            let names = state.connected_devices.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-            let remaining = state.connected_devices.len().saturating_sub(3);
-            let names = if remaining == 0 { names } else { format!("{names} +{remaining}") };
-            card = card.child(label("Connected devices", 14.0, ink()))
-                .child(body(names).key("connected-phones"));
-        }
-        card = card
-            .child(body(
-                "Scan this code in Molo Share for Android or with another device’s camera.",
-            ))
-            .child(row().w_full().justify_center().child(playback::qr_view(
-                "pairing-code",
-                qr,
-                208.0,
-                "Pairing QR code",
-            )))
-            .child(label(
-                link.split("/s/").next().unwrap_or(link),
-                13.0,
-                muted(),
-            ))
-            .child(button(
-                "copy-link",
-                "Copy link",
-                "copy",
-                false,
-                |state, tx| {
-                    if let Some(link) = &state.link {
-                        tx.copy(link.clone());
-                        state.notice = Some(("Share link copied.".into(), false));
-                    }
-                },
-            ));
-    } else {
-        let description = if state.share.as_ref().and_then(Share::folder).is_some() {
-            "Connect Windows to your local network, then select Refresh."
-        } else {
-            "Choose a folder to generate your pairing QR and browser link."
-        };
-        card = card.child(body(description));
+fn start_party(state: &mut State, _: &mut Tx) {
+    let result = (|| {
+        let data = state.config.as_deref().and_then(Path::parent)
+            .context("Molo Share application data is unavailable")?;
+        let folder = data.join("Party files");
+        fs::create_dir_all(&folder)?;
+        state.change_folder(Some(&folder))
+    })();
+    if let Err(error) = result {
+        state.problem(error);
     }
-    card
+}
+
+fn pairing(state: &State, workspace: Workspace, show_qr: bool) -> El {
+    let card = panel().fill(accent_surface());
+    let Some(folder) = state.share.as_ref().and_then(Share::folder) else {
+        return card
+            .child(label("Start a sharing party", 24.0, ink()).wrap())
+            .child(body("Start a party so nearby devices can join and exchange files."))
+            .child(row().w_full().child(button(
+                "start-party", "Start party", "wifi", true, start_party,
+            )));
+    };
+    let name = folder.file_name().and_then(|name| name.to_str()).unwrap_or("Shared folder");
+    let mut details = col().w_full().min_w(0.0).gap(10.0)
+        .child(label(if show_qr { "Party invite" } else { "Your sharing party" }, 24.0, ink()).wrap())
+        .child(body(format!("Sharing {name}")))
+        .child(party_graph(&state.connected_devices));
+    let mut actions = row().w_full().gap(6.0).flex_wrap();
+    if let Some(qr) = &state.pairing {
+        if let Some(link) = &state.link {
+            let manual = state.share.as_ref().and_then(Share::discovery_password)
+                .and_then(|password| molo_share_core::manual_invite(link, &password));
+            let address = if let Some(manual) = &manual {
+                details = details.child(body(format!("Join code · {}", manual.path().trim_start_matches("/j/"))));
+                manual.as_str()
+            } else {
+                link
+            };
+            details = details.child(label("Type in browser", 13.0, ink()))
+                .child(body(address.strip_prefix("http://").unwrap_or(address)));
+        }
+        actions = actions.child(button(
+            "copy-link", "Copy invite link", "copy", true, |state, tx| {
+                if let Some(link) = &state.link {
+                    tx.copy(link.clone());
+                    state.notice = Some(("Invite link copied.".into(), false));
+                }
+            },
+        ));
+        let details = details.child(actions.child(end_party_button()));
+        if !show_qr {
+            return card.child(details);
+        }
+        let invite = playback::qr_view("pairing-code", qr, 176.0, "Party invite QR code");
+        return if workspace.compact() {
+            card.child(details).child(row().w_full().justify_center().child(invite))
+        } else {
+            card.child(row().w_full().gap(18.0).center_y().child(details.w(0.0).grow(1.0)).child(invite))
+        };
+    }
+    card.child(details.child(body("Connect this PC to your local network to invite people."))
+        .child(actions.child(button("refresh-invite", "Refresh invite", "refresh", true, |state, _| {
+            if let Err(error) = state.refresh_link() {
+                state.problem(error);
+            } else if state.link.is_none() {
+                state.problem("No local network address is available yet.");
+            } else {
+                state.notice = None;
+            }
+        })).child(end_party_button())))
+}
+
+fn end_party_button() -> El {
+    button("end-party", "End party", "stop", false, disconnect_party)
 }
 
 fn files(state: &State, workspace: Workspace) -> El {
@@ -947,6 +1474,7 @@ fn files(state: &State, workspace: Workspace) -> El {
                 "Shared files",
                 "Choose a folder for nearby devices.",
             ))
+            .child(button("files-transfers", "Shared and received files", "inbox", false, show_transfers))
             .child(
                 panel()
                     .fill(accent_surface())
@@ -1076,6 +1604,7 @@ fn files(state: &State, workspace: Workspace) -> El {
         .w_full()
         .gap(10.0)
         .child(panel().padding(11.0).fill(accent_surface()).child(toolbar))
+        .child(button("files-transfers", "Shared and received files", "inbox", false, show_transfers))
         .child(label(count_label, 12.0, muted()))
         .child(if count == 0 {
             panel().child(body("This folder is empty."))
@@ -1150,7 +1679,7 @@ fn offline(state: &State, compact: bool, scale: f32) -> El {
     } else {
         card.child(label("Send a file", 22.0, ink()))
             .child(body(
-                "Choose a file and open the Offline QR scanner on the receiving phone.",
+                "Choose a file and select Scan QR on the receiving device.",
             ))
             .child(playback::frame_size_controls(
                 state.frame_bytes,

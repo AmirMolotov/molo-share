@@ -10,6 +10,10 @@ mod desktop_shell;
 mod desktop_remote;
 #[cfg(windows)]
 mod desktop_thumbnail;
+#[cfg(windows)]
+mod desktop_web;
+#[cfg(windows)]
+mod desktop_links;
 #[cfg(target_os = "android")]
 mod mobile;
 #[cfg(target_os = "android")]
@@ -24,13 +28,35 @@ use mobile as platform;
 enum Page {
     #[default]
     Connect,
+    #[cfg(not(target_os = "android"))]
+    PartyQr,
+    #[cfg(target_os = "android")]
+    Host,
+    #[cfg(windows)]
+    RemoteQr,
     Files,
     Offline,
     Transfers,
     Preferences,
 }
 
+impl Page {
+    #[cfg(not(target_os = "android"))]
+    fn is_qr_detail(self) -> bool {
+        match self {
+            Self::PartyQr | Self::Offline => true,
+            #[cfg(windows)]
+            Self::RemoteQr => true,
+            _ => false,
+        }
+    }
+}
+
 pub fn start() {
+    #[cfg(windows)]
+    if desktop_links::handle_startup() {
+        return;
+    }
     let mobile = cfg!(target_os = "android");
     let size = if mobile {
         (390.0, 844.0)

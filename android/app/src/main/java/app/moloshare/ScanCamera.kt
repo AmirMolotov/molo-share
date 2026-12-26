@@ -6,6 +6,7 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
 import android.os.Handler
 import android.util.Size
@@ -14,11 +15,12 @@ import kotlin.math.abs
 
 // Camera2 callbacks and this session's lifecycle run on the activity's main handler.
 @Suppress("DEPRECATION")
-internal class PairingCamera(
+internal class ScanCamera(
     private val manager: CameraManager,
     private val holder: SurfaceHolder,
     private val handler: Handler,
     private val canDecode: () -> Boolean,
+    private val onPreviewReady: () -> Unit,
     private val onFrame: (ByteArray, Int, Int) -> Unit,
     private val onFailure: () -> Unit,
 ) : AutoCloseable {
@@ -26,8 +28,11 @@ internal class PairingCamera(
     private var capture: CameraCaptureSession? = null
     private var frames: ImageReader? = null
     private var previewSize: Size? = null
+    private var continuousFocus = false
     private var configuring = false
     private var closed = false
+    var previewReady = false
+        private set
 
     @SuppressLint("MissingPermission") // ScanActivity checks permission before creating the session.
     fun open() {
@@ -36,10 +41,12 @@ internal class PairingCamera(
                 manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
                     CameraCharacteristics.LENS_FACING_BACK
             } ?: error("No rear camera")
-            val outputs = checkNotNull(manager.getCameraCharacteristics(id)
-                .get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
+            val characteristics = manager.getCameraCharacteristics(id)
+            continuousFocus = characteristics.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                ?.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE) == true
+            val outputs = checkNotNull(characteristics.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
             val analysis = checkNotNull(outputs.getOutputSizes(ImageFormat.YUV_420_888)
-                ?.minByOrNull { abs(it.width - 640) + abs(it.height - 480) })
+                ?.minByOrNull { abs(it.width - 1280) + abs(it.height - 720) })
             val preview = checkNotNull(outputs.getOutputSizes(SurfaceHolder::class.java)
                 ?.minByOrNull { abs(it.width - analysis.width) + abs(it.height - analysis.height) })
             previewSize = preview
@@ -77,6 +84,7 @@ internal class PairingCamera(
         val surfaces = listOf(holder.surface, checkNotNull(frames).surface)
         val request = opened.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
             surfaces.forEach(::addTarget)
+            if (continuousFocus) set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }.build()
         opened.createCaptureSession(surfaces, object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
@@ -85,7 +93,11 @@ internal class PairingCamera(
                     return
                 }
                 capture = session
-                cameraOperation { session.setRepeatingRequest(request, null, handler) }
+                cameraOperation {
+                    session.setRepeatingRequest(request, null, handler)
+                    previewReady = true
+                    onPreviewReady()
+                }
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
@@ -146,6 +158,7 @@ internal class PairingCamera(
     override fun close() {
         if (closed) return
         closed = true
+        previewReady = false
         capture?.let { runCatching { it.close() } }
         device?.let { runCatching { it.close() } }
         frames?.let { runCatching { it.close() } }

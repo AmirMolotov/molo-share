@@ -6,6 +6,7 @@ use jni::{
     sys::jstring,
 };
 use molo_share_core::{
+    discovery,
     optical::Broadcast,
     server::{self, Share},
 };
@@ -29,6 +30,15 @@ pub fn transfers() -> Vec<molo_share_core::Transfer> {
         .unwrap_or_default()
 }
 
+pub fn connected_devices() -> Vec<String> {
+    SERVER
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(Share::connected_devices)
+        .unwrap_or_default()
+}
+
 fn server(input: &Value) -> Result<Share> {
     let mut slot = SERVER.lock().unwrap();
     if let Some(share) = slot.as_ref() {
@@ -38,6 +48,9 @@ fn server(input: &Value) -> Result<Share> {
         .as_str()
         .context("Android inbox path is missing")?;
     let share = Share::start(PathBuf::from(inbox), 0)?;
+    if let Err(error) = share.enable_discovery("Android phone") {
+        eprintln!("Molo Share could not advertise on the local network: {error}");
+    }
     *slot = Some(share.clone());
     Ok(share)
 }
@@ -68,25 +81,29 @@ pub fn stop_playback() {
 fn perform(operation: &str, input: Value) -> Result<Value> {
     match operation {
         "wifi_on" => {
-            let share = server(&input)?;
             let root = input["root"]
                 .as_str()
                 .context("Android shared folder is missing")?;
-            let ip = address(&input);
-            share
-                .origin_at(ip)
-                .context("Connect this phone to Wi-Fi or a hotspot first")?;
+            let ip = address(&input)
+                .filter(|ip| ip.is_private() || ip.is_link_local())
+                .context("Connect this phone to the same local network as the desktop")?;
+            let share = server(&input)?;
             share.set_folder(Some(PathBuf::from(root).as_path()))?;
             let link = share
-                .link_at(ip)
-                .context("Could not open a Wi-Fi address")?;
-            Ok(json!({"link": link}))
+                .link_at(Some(ip))
+                .context("Could not open a local network address")?;
+            Ok(json!({"link": link, "password": share.discovery_password()}))
         }
         "wifi_off" => {
             if let Some(share) = SERVER.lock().unwrap().as_ref() {
                 share.set_folder(None)?;
             }
             Ok(json!({}))
+        }
+        "workspace" => {
+            let share = server(&input)?;
+            let url = share.host_workspace_url().context("Start a sharing party to open its workspaces")?;
+            Ok(json!({"url": url}))
         }
         "optical_off" => {
             OUTBOUND.lock().unwrap().take();
@@ -97,15 +114,14 @@ fn perform(operation: &str, input: Value) -> Result<Value> {
             let share = server(&input)?;
             Ok(json!(server::list(&share.inbox, "")?))
         }
+        "discover" => Ok(json!({"sessions": discovery::scan()?})),
         "optical" => {
             let name = input["name"].as_str().context("The file has no name")?;
             let path = input["path"].as_str().context("The file is unavailable")?;
             let frame_bytes = input["frameBytes"]
                 .as_u64()
                 .context("The QR frame size is missing")?;
-            let origin = server(&input)
-                .ok()
-                .and_then(|share| share.origin_at(address(&input)));
+            let origin = address(&input).and_then(|ip| server(&input).ok()?.origin_at(Some(ip)));
             let transfer = Broadcast::new(name.into(), File::open(path)?, origin, frame_bytes)?
                 .with_host(input["host"].as_str().unwrap_or("Android phone"));
             *OUTBOUND.lock().unwrap() = Some(Arc::new(transfer));

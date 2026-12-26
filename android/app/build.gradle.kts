@@ -14,8 +14,8 @@ android {
         applicationId = "app.moloshare"
         minSdk = 26
         targetSdk = 35
-        versionCode = 23
-        versionName = "0.2.18"
+        versionCode = 26
+        versionName = "0.2.21"
     }
     sourceSets.getByName("main").java.srcDir(file("$runeAndroid/src/main/java"))
     sourceSets.getByName("main").jniLibs.srcDir(file(moloJni))

@@ -12,7 +12,7 @@ use molo_share_core::{
     Entry, Transfer, local_link,
     optical::{Frame, Receiver, decode_setup},
 };
-use rune::{El, Pixels, Tx, Waker, col, row, spacer};
+use rune::{El, Pixels, Tx, Waker, col, row};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, VecDeque},
@@ -48,7 +48,10 @@ pub struct State {
     playback: Option<Playback>,
     preparing: bool,
     frame_bytes: u64,
-    wifi: Option<(String, Pixels)>,
+    starting_host: bool,
+    hosting: bool,
+    wifi: Option<(String, Pixels, Option<String>)>,
+    connected_devices: Vec<String>,
     bluetooth_waiting: bool,
     inbox: Option<Vec<Entry>>,
     thumbnails: HashMap<String, Option<Pixels>>,
@@ -57,6 +60,8 @@ pub struct State {
 
     library_revision: Option<u64>,
     library_name: Option<String>,
+    party_files: Vec<String>,
+    direct_notice: Option<(String, String)>,
     directory_stamp: Option<String>,
     next_watch: f64,
     next_activity: f64,
@@ -97,7 +102,10 @@ impl State {
             playback: None,
             preparing: false,
             frame_bytes: playback::DEFAULT_FRAME_BYTES,
+            starting_host: false,
+            hosting: false,
             wifi: None,
+            connected_devices: Vec::new(),
             bluetooth_waiting: false,
             inbox: None,
             thumbnails: HashMap::new(),
@@ -106,6 +114,8 @@ impl State {
 
             library_revision: None,
             library_name: None,
+            party_files: Vec::new(),
+            direct_notice: None,
             directory_stamp: None,
             next_watch: 0.0,
             next_activity: 0.0,
@@ -123,10 +133,17 @@ impl State {
                 true,
             ));
             self.loading = false;
+            if kind == "wifi_on" {
+                self.starting_host = false;
+            }
         }
     }
 
     fn pair(&mut self, value: &str) {
+        if self.hosting || self.starting_host {
+            self.problem("End your host session before joining another device.");
+            return;
+        }
         let Some(mut base) = local_link(value.trim()) else {
             self.notice = Some((
                 "Scan the pairing QR shown on the other device.".into(),
@@ -197,6 +214,12 @@ impl State {
             data["photos"] = json!(photos);
         }
         self.command(if preview { "play" } else { "download" }, data);
+    }
+
+    fn save_folder(&mut self, path: &str, name: &str) {
+        if let Some(url) = self.file_url(path, true) {
+            self.command("download", json!({"url": url.as_str(), "name": format!("{name}.zip")}));
+        }
     }
 
     fn request_thumbnail(&mut self, key: &str, entry: &Entry, source: MediaSource) {
@@ -294,7 +317,23 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     state.notice = None;
                 }
             }
-            "notice" => state.notice = Some((data, false)),
+            "notice" => state.notice = (!data.is_empty()).then_some((data, false)),
+            "party_files" => {
+                if let Ok(value) = serde_json::from_str::<Value>(&data)
+                    && state.pending_base.is_none()
+                    && (state.base.as_ref().map(Url::as_str) == value["base"].as_str()
+                        || state.hosting && state.base.is_none())
+                    && let Ok(files) = serde_json::from_value(value["shared"].clone())
+                {
+                    state.party_files = files;
+                    if let Some(notice) = value["notice"].as_str() {
+                        state.notice = Some((notice.to_owned(), false));
+                    }
+                    if let (Some(id), Some(message)) = (value["directId"].as_str(), value["directMessage"].as_str()) {
+                        state.direct_notice = Some((id.into(), message.into()));
+                    }
+                }
+            }
             "error" => state.notice = Some((data, true)),
             "downloads" => {
                 if let Ok(downloads) = serde_json::from_str(&data) {
@@ -364,11 +403,38 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                     }
                 }
             }
-            "wifi_link" => match playback::qr_pixels(&data) {
-                Ok(qr) => state.wifi = Some((data, qr)),
-                Err(error) => state.problem(error),
-            },
-            "wifi_off" => state.wifi = None,
+            "wifi_link" => {
+                state.starting_host = false;
+                state.hosting = true;
+                if let Ok(value) = serde_json::from_str::<Value>(&data)
+                    && let Some(link) = value["link"].as_str()
+                {
+                    let canonical = local_link(link);
+                    match playback::qr_pixels(canonical.as_ref().map_or(link, Url::as_str)) {
+                        Ok(qr) => state.wifi = Some((
+                            link.to_owned(),
+                            qr,
+                            value["password"].as_str().map(str::to_owned),
+                        )),
+                        Err(error) => state.problem(error),
+                    }
+                }
+            }
+            "wifi_error" => {
+                state.starting_host = false;
+                state.problem(data);
+            }
+            "wifi_off" => {
+                state.hosting = false;
+                state.wifi = None;
+                state.connected_devices.clear();
+                state.direct_notice = None;
+            }
+            "wifi_unavailable" => {
+                state.hosting = true;
+                state.wifi = None;
+                state.connected_devices.clear();
+            }
             "bluetooth_wait" => state.bluetooth_waiting = true,
             "bluetooth_idle" => {
                 state.bluetooth_waiting = false;
@@ -418,6 +484,8 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
                             state.base = Some(base);
                             state.page = Page::Files;
                             state.library_name = None;
+                            state.party_files.clear();
+                            state.direct_notice = None;
                             state.next_watch = 0.0;
                         }
                         state.library_revision = value["revision"].as_u64();
@@ -454,6 +522,13 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     }
     if now >= state.next_activity {
         state.next_activity = now + 0.4;
+        if state.wifi.is_some() {
+            let devices = peer::connected_devices();
+            if devices != state.connected_devices {
+                state.connected_devices = devices;
+                updated = true;
+            }
+        }
         let activity = peer::transfers();
         if activity != state.network_activity {
             if let Some(item) = activity.iter().find(|item| {
@@ -489,6 +564,12 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
             }
         }
         tx.wake_at_key(rune::WakeKey::new(5), state.next_watch);
+    } else if state.hosting && state.wifi.is_some() {
+        if now >= state.next_watch {
+            state.next_watch = now + 2.5;
+            let _ = dispatch("watch_host_workspace", "{}");
+        }
+        tx.wake_at_key(rune::WakeKey::new(5), state.next_watch);
     }
     if state.page == Page::Offline
         && let Some(playback) = &mut state.playback
@@ -505,12 +586,14 @@ pub fn poll(state: &mut State, now: f64, tx: &mut Tx) -> bool {
     updated
 }
 
-pub fn on_key(state: &mut State, key: &rune::KeyEvent, _: &mut Tx) -> bool {
+pub fn on_key(state: &mut State, key: &rune::KeyEvent, tx: &mut Tx) -> bool {
     if key.key != rune::Key::Escape {
         return false;
     }
-    if matches!(state.page, Page::Transfers | Page::Preferences | Page::Offline) {
-        state.page = Page::Connect;
+    if matches!(state.page, Page::Transfers | Page::Preferences) {
+        open_page(state, tx, Page::Connect);
+    } else if state.page == Page::Offline {
+        open_page(state, tx, Page::Host);
     } else if state.page == Page::Files && !state.relative.is_empty() {
         parent(state);
     } else {
@@ -525,9 +608,46 @@ pub fn status(state: &State) -> (&'static str, bool) {
     } else if state.base.is_some() {
         ("Device connected", true)
     } else if state.wifi.is_some() {
-        ("Wi-Fi sharing on", true)
+        ("Hosting", true)
+    } else if state.hosting {
+        ("Waiting for Wi-Fi", false)
     } else {
         ("No device connected", false)
+    }
+}
+
+pub fn party_name(state: &State) -> Option<String> {
+    if state.wifi.is_some() {
+        Some("Hosting".into())
+    } else {
+        state.base.as_ref().map(|_| {
+            state.library_name.as_ref().map_or_else(|| "Party connected".into(), |name| format!("Party · {name}"))
+        })
+    }
+}
+
+fn disconnect_party(state: &mut State, tx: &mut Tx) {
+    if state.hosting {
+        state.command("wifi_off", json!({}));
+    } else {
+        state.base = None;
+        state.pending_base = None;
+        state.library_name = None;
+        state.party_files.clear();
+        state.direct_notice = None;
+        state.library_revision = None;
+        state.directory_stamp = None;
+        state.entries.clear();
+        state.relative.clear();
+        state.gallery_letter = None;
+        state.request += 1;
+        state.loading = false;
+        state.notice = None;
+    }
+    if state.page == Page::Files {
+        state.page = Page::Connect;
+        tx.instant();
+        tx.scroll_to_instant("content-scroll", 0.0, 0.0);
     }
 }
 
@@ -539,26 +659,127 @@ fn parent(state: &mut State) {
     state.load(path.into());
 }
 
-fn scan_pair(state: &mut State, _: &mut Tx) {
-    state.command("scan", json!({"mode": "pair"}));
+fn scan_qr(state: &mut State, _: &mut Tx) {
+    state.command("scan", json!({}));
+}
+
+fn scan_network(state: &mut State, _: &mut Tx) {
+    state.command("discover", json!({}));
 }
 
 fn choose_optical(state: &mut State, _: &mut Tx) {
     state.command("optical_pick", json!({"frameBytes": state.frame_bytes}));
 }
 
+pub fn open_page(state: &mut State, tx: &mut Tx, page: Page) {
+    let page = if page == Page::Connect && state.base.is_some() {
+        Page::Files
+    } else {
+        page
+    };
+    if state.page != page {
+        state.page = page;
+        state.notice = None;
+        tx.instant();
+        tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+    }
+}
+
 pub fn content(state: &State, workspace: Workspace) -> El {
     match state.page {
+        Page::Connect => connect(state),
         Page::Files => files(state, workspace),
-        Page::Offline => col().w_full().gap(8.0)
-            .child(button("back-to-connect", "Connect", "back", false, |state, tx| {
-                state.page = Page::Connect;
-                tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+        Page::Host => host(state),
+        Page::Offline => offline(state, workspace.compact(), workspace.scale),
+        Page::Transfers => transfers(state),
+        Page::Preferences => preferences(state)
+            .child(button("bluetooth-relay", "Bluetooth relay", "bluetooth", false, |state, _| {
+                state.command("bluetooth_relay", json!({}));
             }))
-            .child(offline(state, workspace.compact(), workspace.scale)),
-        Page::Connect | Page::Transfers => transfers(state),
-        Page::Preferences => preferences(state),
+            .child(icon_button("remote-diagnostics", "Copy Remote Control diagnostics", "copy",
+                |state, _| state.command("remote_diagnostics", json!({})))),
     }
+}
+
+fn connect(state: &State) -> El {
+    let mut actions = panel().fill(accent_surface())
+        .child(button("scan-qr", "Scan QR", "scan", true, scan_qr));
+    if !state.hosting && !state.starting_host {
+        actions = actions.child(button(
+            "scan-network", "Find nearby host", "wifi", false, scan_network,
+        ));
+    }
+    col().w_full().gap(10.0)
+        .child(label("Connect", 26.0, ink()))
+        .child(actions)
+        .child(button("bluetooth-send", "Send via Bluetooth", "bluetooth", false, |state, _| {
+            state.command("bluetooth_send", json!({}));
+        }))
+}
+
+fn host(state: &State) -> El {
+    let mut share = panel().fill(accent_surface());
+    if let Some((link, qr, password)) = &state.wifi {
+        let copy = link.clone();
+        let manual = password.as_deref().and_then(|password| molo_share_core::manual_invite(link, password));
+        let address = manual.as_ref().map_or(link.as_str(), Url::as_str);
+        share = share
+            .child(row().w_full().justify_center().child(playback::qr_view(
+                "phone-pairing", qr, 176.0, "Host invite QR code",
+            )))
+            .child(label("Type in browser", 13.0, ink()))
+            .child(label(address.strip_prefix("http://").unwrap_or(address), 12.0, ink()).wrap().wrap_anywhere())
+            .child(button("copy-wifi-link", "Copy invite link", "copy", false, move |state, tx| {
+                tx.copy(copy.clone());
+                state.notice = Some(("Invite link copied.".into(), false));
+            }));
+        if let Some(manual) = &manual {
+            share = share.child(body(format!("Join code · {}", manual.path().trim_start_matches("/j/"))));
+        }
+        if !state.connected_devices.is_empty() {
+            share = share.child(party_graph(&state.connected_devices));
+        }
+        share = share
+            .child(button("wifi-pick", "Add a file", "folder", true, |state, _| {
+                state.command("wifi_pick", json!({}));
+            }))
+            .child(button("open-workspaces", "Workspaces", "wifi", false, open_workspace));
+    } else if state.hosting {
+        share = share.child(body("Reconnect this phone to Wi-Fi or Ethernet to show the invite."));
+    } else if state.starting_host {
+        share = share.child(body("Starting host…"));
+    } else if state.pending_base.is_some() {
+        share = share.child(body("Connecting to a host…"));
+    } else if state.base.is_some() {
+        share = share.child(body("Disconnect from the current host to start sharing."))
+            .child(button("disconnect-guest", "Disconnect", "stop", false, disconnect_party));
+    } else {
+        share = share
+            .child(body("Connect your phone and desktop to the same local network. The desktop can use Ethernet."))
+            .child(button("host-wifi", "Start hosting", "wifi", true, |state, _| {
+                state.starting_host = true;
+                state.command("wifi_on", json!({}));
+            }));
+    }
+    if state.hosting {
+        share = share.child(button("stop-wifi", "End hosting", "stop", false, disconnect_party));
+    }
+    let bluetooth = if state.bluetooth_waiting {
+        button("bluetooth-cancel", "Stop Bluetooth receive", "stop", false, |state, _| {
+            state.command("bluetooth_cancel", json!({}));
+        })
+    } else {
+        button("bluetooth-receive", "Receive via Bluetooth", "bluetooth", false, |state, _| {
+            state.command("bluetooth_receive", json!({}));
+        })
+    };
+    col().w_full().gap(10.0)
+        .child(label("Host", 26.0, ink()))
+        .child(share)
+        .child(bluetooth)
+        .child(button("offline", "Send offline", "qr", false, |state, tx| {
+            open_page(state, tx, Page::Offline);
+        }))
 }
 
 pub fn gallery_files(state: &State) -> &[Entry] {
@@ -574,10 +795,15 @@ pub fn change_appearance(state: &mut State, dark: bool) {
     state.command("appearance", json!({"dark": dark}));
 }
 
-fn open_inbox(state: &mut State, tx: &mut Tx) {
-    state.page = Page::Transfers;
+pub fn open_inbox(state: &mut State, tx: &mut Tx) {
+    open_page(state, tx, Page::Transfers);
     state.command("inbox", json!({}));
-    tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+}
+
+pub fn has_activity(state: &State) -> bool {
+    state.recent.is_some()
+        || !state.receiving.is_empty()
+        || state.network_activity.iter().any(|item| !item.complete)
 }
 
 pub fn activity(state: &State, compact: bool) -> El {
@@ -585,18 +811,7 @@ pub fn activity(state: &State, compact: bool) -> El {
         row()
             .w_full()
             .center_y()
-            .gap(5.0)
-            .child(label("Activity", 12.0, ink()))
-            .child(spacer())
-            .child(
-                icon_button(
-                    "activity-inbox",
-                    "Show downloads and inbox",
-                    "inbox",
-                    open_inbox,
-                )
-                .size(34.0, 34.0),
-            ),
+            .child(label("Activity", 12.0, ink())),
     );
     let active = state
         .receiving
@@ -718,28 +933,7 @@ fn offline(state: &State, compact: bool, scale: f32) -> El {
             .padding(12.0)
             .fill(accent_surface())
             .gap(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .flex_wrap()
-                    .child(button(
-                        "choose-optical",
-                        "Send a file",
-                        "folder",
-                        true,
-                        choose_optical,
-                    ))
-                    .child(button(
-                        "scan-optical",
-                        "Open camera",
-                        "scan",
-                        false,
-                        |state, _| {
-                            state.command("scan", json!({"mode": "optical"}));
-                        },
-                    )),
-            )
+            .child(button("choose-optical", "Send a file", "folder", true, choose_optical))
             .child(playback::frame_size_controls(
                 state.frame_bytes,
                 |state, bytes| state.frame_bytes = bytes,
@@ -758,213 +952,87 @@ fn video_name(name: &str) -> bool {
 }
 
 fn transfers(state: &State) -> El {
-    let header = row()
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(label("Connect", 26.0, ink()))
-        .child(spacer())
-        .child(button(
-            "nearby-devices",
-            "Devices",
-            "",
-            state.page == Page::Connect,
-            |state, tx| {
-                state.page = Page::Connect;
-                tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+    let inbox = state.inbox.as_deref().unwrap_or_default();
+    let count = state.downloads.len() + inbox.len();
+    let downloaded = state.downloads.iter().map(|download| {
+        let id = download.id.clone();
+        recent_row(
+            format!("saved-{id}"),
+            &download.name,
+            download.bytes,
+            move |state, _| {
+                state.command("open_download", json!({"id": id}));
             },
-        ))
-        .child(button(
-            "nearby-inbox",
-            "Inbox",
-            "",
-            state.page == Page::Transfers,
-            open_inbox,
-        ));
-    let shell = col().w_full().gap(9.0).child(header);
-    if state.page == Page::Transfers {
-        let inbox = state.inbox.as_deref().unwrap_or_default();
-        let count = state.downloads.len() + inbox.len();
-        let downloaded = state.downloads.iter().map(|download| {
-            let id = download.id.clone();
-            recent_row(
-                format!("saved-{id}"),
-                &download.name,
-                download.bytes,
-                move |state, _| {
-                    state.command("open_download", json!({"id": id}));
-                },
-            )
-        });
-        let received = inbox.iter().map(|entry| {
-            let name = entry.name.clone();
-            let save = name.clone();
-            row()
-                .w_full()
-                .gap(4.0)
-                .center_y()
-                .child(
-                    recent_row(
-                        format!("received-{}", entry.path),
-                        &entry.name,
-                        entry.bytes,
-                        move |state, _| {
-                            state.command("open_inbox_file", json!({"name": name}));
-                        },
-                    )
-                    .w(0.0)
-                    .grow(1.0),
-                )
-                .child(icon_button(
-                    format!("save-{}", entry.path),
-                    format!("Save {}", entry.name),
-                    "download",
+        )
+    });
+    let received = inbox.iter().map(|entry| {
+        let name = entry.name.clone();
+        let save = name.clone();
+        row()
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .child(
+                recent_row(
+                    format!("received-{}", entry.path),
+                    &entry.name,
+                    entry.bytes,
                     move |state, _| {
-                        state.command("save_inbox", json!({"name": save}));
+                        state.command("open_inbox_file", json!({"name": name}));
                     },
-                ))
-        });
-        let mut list = panel().padding(8.0).gap(4.0);
-        for item in downloaded.chain(received) {
-            list = list.child(item);
-        }
-        if count == 0 {
-            list = list.child(body("Your downloads and received files appear here."));
-        }
-        return shell.child(list);
-    }
-
-    let mut wifi = panel().padding(12.0).gap(6.0).fill(accent_surface());
-    let mut actions = row().w_full().gap(5.0).center_y().flex_wrap();
-    if let Some((link, qr)) = &state.wifi {
-        wifi = wifi.child(row().w_full().justify_center().child(playback::qr_view(
-            "phone-pairing",
-            qr,
-            144.0,
-            "Pairing QR code for this phone",
-        )));
-        let link = link.clone();
-        actions = actions
+                )
+                .w(0.0)
+                .grow(1.0),
+            )
             .child(icon_button(
-                "copy-wifi-link",
-                "Copy pairing link",
-                "copy",
-                move |state, tx| {
-                    tx.copy(link.clone());
-                    state.notice = Some(("Share link copied.".into(), false));
+                format!("save-{}", entry.path),
+                format!("Save {}", entry.name),
+                "download",
+                move |state, _| {
+                    state.command("save_inbox", json!({"name": save}));
                 },
             ))
-            .child(icon_button(
-                "stop-wifi",
-                "Stop Wi-Fi sharing",
-                "stop",
-                |state, _| state.command("wifi_off", json!({})),
-            ));
-    } else {
-        wifi = wifi.child(label("Wi-Fi sharing", 18.0, ink())).child(label(
-            "Use the same Wi-Fi or hotspot.",
-            12.0,
-            muted(),
-        ));
-        actions = actions.child(button(
-            "host-wifi",
-            "Show pairing QR",
-            "qr",
-            true,
-            |state, _| state.command("wifi_on", json!({})),
-        ));
+    });
+    let mut list = panel().padding(8.0).gap(4.0);
+    for item in downloaded.chain(received) {
+        list = list.child(item);
     }
-    actions = actions
-        .child(icon_button(
-            "wifi-pick",
-            "Share a file over Wi-Fi",
-            "folder",
-            |state, _| state.command("wifi_pick", json!({})),
-        ))
-        .child(icon_button(
-            "pair-other",
-            "Scan pairing QR",
-            "scan",
-            scan_pair,
-        ));
-    if state.base.is_some() {
-        actions = actions.child(icon_button(
-            "choose-upload",
-            "Send to connected device",
-            "upload",
-            upload_to_peer,
-        ));
+    if count == 0 {
+        list = list.child(body("Your downloads and received files appear here."));
     }
-    let bluetooth = panel()
-        .padding(12.0)
-        .gap(6.0)
-        .fill(apricot())
-        .child(label("Bluetooth", 18.0, ink()))
-        .child(
-            label(
-                if state.bluetooth_waiting {
-                    "Waiting for the other phone…"
-                } else {
-                    "Pair both phones in Android settings."
-                },
-                12.0,
-                ink(),
-            )
-            .wrap(),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .flex_wrap()
-                .child(button(
-                    "bluetooth-send",
-                    "Send",
-                    "upload",
-                    false,
-                    |state, _| state.command("bluetooth_send", json!({})),
-                ))
-                .child(if state.bluetooth_waiting {
-                    icon_button(
-                        "bluetooth-cancel",
-                        "Cancel Bluetooth receive",
-                        "stop",
-                        |state, _| state.command("bluetooth_cancel", json!({})),
-                    )
-                } else {
-                    button(
-                        "bluetooth-receive",
-                        "Receive",
-                        "download",
-                        true,
-                        |state, _| state.command("bluetooth_receive", json!({})),
-                    )
-                }),
-        );
-    shell.child(wifi.child(actions))
-        .child(
-            panel().padding(12.0).gap(8.0)
-                .child(label("Remote Control", 18.0, ink()))
-                .child(body("View and control a Windows display."))
-                .child(row().w_full().gap(6.0).flex_wrap()
-                    .child(button("remote-scan", "Scan Remote Control QR", "scan", true,
-                        |state, _| state.command("scan", json!({"mode": "remote"}))))
-                    .child(icon_button("remote-diagnostics", "Copy Remote Control diagnostics", "copy",
-                        |state, _| state.command("remote_diagnostics", json!({}))))),
-        )
-        .child(button("offline", "Offline QR", "qr", false, |state, tx| {
-            state.page = Page::Offline;
-            tx.scroll_to_instant("content-scroll", 0.0, 0.0);
-        }))
-        .child(bluetooth)
+    col().w_full().gap(9.0)
+        .child(label("Inbox", 26.0, ink()))
+        .child(list)
 }
 
-fn upload_to_peer(state: &mut State, _: &mut Tx) {
-    if let Some(base) = &state.base
-        && let Ok(url) = base.join("upload")
-    {
-        state.command("upload", json!({"url": url.as_str()}));
+fn open_workspace(state: &mut State, _: &mut Tx) {
+    if let Some(base) = &state.base {
+        let mut url = base.clone();
+        url.set_query(Some("workspace=1"));
+        state.command("workspace", json!({"url": url.as_str()}));
+    } else {
+        state.command("workspace", json!({}));
     }
+}
+
+pub fn direct_notice_text(state: &State) -> Option<String> {
+    state.direct_notice.as_ref().map(|(_, message)| message.clone())
+}
+
+pub fn dismiss_direct_notice(state: &mut State, _: &mut Tx) {
+    state.direct_notice = None;
+}
+
+pub fn open_direct_notice(state: &mut State, _: &mut Tx) {
+    let Some((id, _)) = state.direct_notice.take() else {
+        return;
+    };
+    let data = if let Some(base) = &state.base {
+        json!({"url": base.as_str(), "directFile": id})
+    } else {
+        json!({"directFile": id})
+    };
+    state.command("workspace", data);
 }
 
 fn files(state: &State, workspace: Workspace) -> El {
@@ -979,20 +1047,17 @@ fn files(state: &State, workspace: Workspace) -> El {
                 panel()
                     .fill(accent_surface())
                     .child(icon_badge("scan"))
-                    .child(label("Connect a device", 22.0, ink()))
-                    .child(body(
-                        "On the same Wi-Fi, scan the pairing QR on the device sharing files.",
-                    ))
+                    .child(label("Join a sharing party", 22.0, ink()).wrap())
+                    .child(body("Open Connect to scan a QR or find a party on your Wi-Fi."))
                     .child(button(
-                        "scan-pair",
-                        if state.loading {
-                            "Scan another QR"
-                        } else {
-                            "Scan pairing QR"
-                        },
+                        "connect-to-party",
+                        "Open Connect",
                         "scan",
                         true,
-                        scan_pair,
+                        |state, tx| {
+                            state.page = Page::Connect;
+                            tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+                        },
                     )),
             );
     }
@@ -1010,6 +1075,8 @@ fn files(state: &State, workspace: Workspace) -> El {
         }));
     }
     let count = state.entries.len();
+    let folder_name = title.to_owned();
+    let folder_path = state.relative.clone();
     let tools = tools
         .child(
             col()
@@ -1025,30 +1092,40 @@ fn files(state: &State, workspace: Workspace) -> El {
                 )),
         )
         .child(icon_button(
+            "download-folder",
+            "Download current folder as ZIP",
+            "download",
+            move |state, _| state.save_folder(&folder_path, &folder_name),
+        ))
+        .child(icon_button(
             "refresh",
             "Refresh files",
             "refresh",
             |state, _| state.load(state.relative.clone()),
-        ))
-        .child(icon_button(
-            "scan-pair",
-            "Pair another device",
-            "scan",
-            scan_pair,
         ));
     let shell = shell.child(
         panel()
             .padding(8.0)
             .fill(accent_surface())
             .child(tools)
-            .child(button(
-                "choose-upload",
-                "Send a file",
-                "upload",
-                true,
-                upload_to_peer,
-            )),
+            .child(row().w_full().gap(6.0).flex_wrap()
+            .child(button("files-workspaces", "Shared and direct files", "wifi", true, open_workspace))
+            .child(button("send-file", "Share a file", "upload", false, |state, _| {
+                if let Some(base) = &state.base {
+                    state.command("workspace", json!({"url": base.as_str(), "pick": true}));
+                }
+            }))
+            .child(button("disconnect-files", "Disconnect", "stop", false, disconnect_party))),
     );
+    let shell = if state.party_files.is_empty() {
+        shell
+    } else {
+        let mut recent = panel().child(label("Recently shared with the party", 16.0, ink()));
+        for name in &state.party_files {
+            recent = recent.child(body(name).truncate());
+        }
+        shell.child(recent)
+    };
     if state.entries.is_empty() {
         return shell.child(panel().child(body(if state.loading {
             "Loading files…"
@@ -1069,7 +1146,19 @@ fn files(state: &State, workspace: Workspace) -> El {
                     }
                 },
             );
-            folder_tile(entry, cover, move |state, _| state.load(path.clone()))
+            let cover = cover
+                .label(format!("Open folder {}", entry.name))
+                .press_scale(0.98)
+                .press_scale_snap_reduced_motion(true)
+                .on_press(move |state: &mut State| state.load(path.clone()));
+            let folder = entry.clone();
+            let download = icon_button(
+                format!("download-{}", entry.path),
+                format!("Download folder {} as ZIP", entry.name),
+                "download",
+                move |state, _| state.save_folder(&folder.path, &folder.name),
+            );
+            media_tile(entry, cover, download)
         } else {
             file_tile(state, entry)
         }
@@ -1194,6 +1283,18 @@ extern "system" fn Java_app_moloshare_ScanActivity_nativeOptical(
     let reply = (|| -> anyhow::Result<Value> {
         let operation: String = env.get_string(&operation)?.into();
         let data: String = env.get_string(&data)?.into();
+        if operation == "inspect" {
+            let manifest = if data.starts_with(molo_share_core::optical::START_PREFIX) {
+                decode_setup(&data)?
+            } else {
+                match Frame::decode(&data)? {
+                    Frame::Manifest(manifest) => manifest,
+                    Frame::Chunk { .. } => return Ok(json!({})),
+                }
+            };
+            manifest.validate()?;
+            return Ok(json!({"name": manifest.name}));
+        }
         if operation == "reset" {
             let paths: Value = serde_json::from_str(&data)?;
             let open = |key: &str| -> anyhow::Result<_> {
@@ -1221,14 +1322,14 @@ extern "system" fn Java_app_moloshare_ScanActivity_nativeOptical(
             return Ok(json!({}));
         };
         let mut receiver = session.lock().unwrap();
+        let mut setup = None;
         match operation.as_str() {
             "setup" => {
                 let manifest = decode_setup(&data)?;
                 receiver.accept(Frame::Manifest(manifest.clone()))?;
                 if receiver.manifest().is_some_and(|active| active.id == manifest.id) {
-                    return Ok(json!({"setup": manifest.id, "repair": manifest.repair}));
+                    setup = Some(manifest.id);
                 }
-                return Ok(json!({}));
             }
             "frame" => receiver.accept(Frame::decode(&data)?)?,
             "repair" => {
@@ -1248,12 +1349,16 @@ extern "system" fn Java_app_moloshare_ScanActivity_nativeOptical(
         let Some(manifest) = receiver.manifest() else {
             return Ok(json!({"active": true}));
         };
-        Ok(json!({
+        let mut status = json!({
             "active": true,
             "name": manifest.name, "count": manifest.chunk_count(), "received": receiver.received(),
             "bytes": manifest.bytes, "receivedBytes": receiver.received_bytes(),
             "complete": receiver.is_complete(), "repair": manifest.repair, "missing": missing, "host": manifest.host,
-        }))
+        });
+        if let Some(id) = setup {
+            status["setup"] = json!(id);
+        }
+        Ok(status)
     })()
     .unwrap_or_else(|error| json!({"error": error.to_string()}));
     env.new_string(reply.to_string())

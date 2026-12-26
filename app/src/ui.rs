@@ -3,7 +3,7 @@ use crate::{
     platform::{self, State},
 };
 use molo_share_core::{Entry, Transfer};
-use rune::{Color, Cx, El, Icon, Spring, TextStyle, Tx, col, el, icon, row, spacer, text};
+use rune::{Color, Cx, El, Icon, Spring, TextStyle, Tx, col, el, icon, row, text};
 
 pub use crate::palette::*;
 
@@ -161,6 +161,85 @@ pub fn panel() -> El {
         .fill(surface())
 }
 
+pub fn party_graph(devices: &[String]) -> El {
+    let count = devices.len();
+    let status = match count {
+        0 => "Waiting for guests".into(),
+        1 => "1 guest connected".into(),
+        _ => format!("{count} guests connected"),
+    };
+    let line = || el().fill(accent());
+    let mut graph = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .radius(12.0)
+        .fill(surface())
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .center_y()
+                .gap(8.0)
+                .child(
+                    row()
+                        .size(32.0, 32.0)
+                        .center()
+                        .radius(9.0)
+                        .fill(accent_surface())
+                        .child(glyph("wifi", 18.0, accent())),
+                )
+                .child(label("This device · Host", 14.0, ink()).truncate()),
+        );
+
+    for (index, device) in devices.iter().enumerate() {
+        let mut branch = col()
+            .w(14.0)
+            .h(42.0)
+            .child(line().w(2.0).h(20.0))
+            .child(line().w_full().h(2.0));
+        if index + 1 < count {
+            branch = branch.child(line().w(2.0).h(20.0));
+        }
+        graph = graph.child(
+            row()
+                .w_full()
+                .h(42.0)
+                .center_y()
+                .pl(15.0)
+                .child(branch)
+                .child(
+                    row()
+                        .w(0.0)
+                        .min_w(0.0)
+                        .grow(1.0)
+                        .h(34.0)
+                        .px(10.0)
+                        .center_y()
+                        .gap(8.0)
+                        .radius(8.0)
+                        .fill(rail())
+                        .help(device.clone())
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(accent()))
+                        .child(
+                            label(device, 13.0, ink())
+                                .w(0.0)
+                                .min_w(0.0)
+                                .grow(1.0)
+                                .truncate(),
+                        ),
+                ),
+        );
+    }
+
+    col()
+        .w_full()
+        .gap(6.0)
+        .child(label("Connections", 14.0, ink()))
+        .child(graph)
+        .child(body(status))
+}
+
 pub fn icon_button(
     key: impl Into<String>,
     title: impl Into<String>,
@@ -187,8 +266,32 @@ pub fn button(
 ) -> El {
     let title = title.into();
     let foreground = if primary { WHITE } else { accent() };
+    button_shell(key, &title, icon, primary, action).child(label(title, 13.0, foreground))
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn bounded_menu_button(
+    key: impl Into<String>,
+    title: impl Into<String>,
+    icon: &str,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let title = title.into();
+    button_shell(key, &title, icon, false, action).w_full().min_w(0.0).h(46.0).justify_start()
+        .child(label(title, 13.0, accent()).w(0.0).grow(1.0).min_w(0.0)
+            .wrap().wrap_anywhere().max_lines(2))
+}
+
+fn button_shell(
+    key: impl Into<String>,
+    title: &str,
+    icon: &str,
+    primary: bool,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let foreground = if primary { WHITE } else { accent() };
     let mut button = action_row(key, action)
-        .label(title.clone())
+        .label(title.to_owned())
         .px(15.0)
         .gap(7.0)
         .radius(if cfg!(target_os = "android") {
@@ -206,7 +309,44 @@ pub fn button(
     if !icon.is_empty() {
         button = button.child(glyph(icon, 17.0, foreground));
     }
-    button.child(label(title, 13.0, foreground))
+    button
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn qr_tabs(
+    generating: bool,
+    scan: fn(&mut State, &mut Tx),
+    generate: fn(&mut State, &mut Tx),
+) -> El {
+    row().key("qr-tabs").w_full().gap(8.0).flex_wrap()
+        .child(button("scan-qr", "Scan QR", "scan", !generating, scan))
+        .child(button("generate-qr", "Generate QR", "qr", generating, generate).a11y_selected(generating))
+}
+
+#[cfg(not(target_os = "android"))]
+pub fn open_generate_qr(state: &mut State, tx: &mut Tx) {
+    state.generate_menu = true;
+    tx.focus("party-qr", false);
+}
+
+#[cfg(not(target_os = "android"))]
+fn generate_qr_menu(state: &State, view: El) -> El {
+    if !state.generate_menu {
+        return view;
+    }
+    let choose = |page| move |state: &mut State, tx: &mut Tx| {
+        state.generate_menu = false;
+        state.page = page;
+        tx.scroll_to_instant("content-scroll", 0.0, 0.0);
+    };
+    let menu = panel().key("generate-qr-menu").role("menu")
+        .anchored_fit("generate-qr", rune::Side::Bottom, rune::Align::Start, 6.0)
+        .modal(true, |state: &mut State| state.generate_menu = false)
+        .w(240.0).padding(10.0).gap(6.0).fill(surface()).border(1.0, outline())
+        .child(bounded_menu_button("party-qr", "Party invite", "wifi", choose(Page::PartyQr)));
+    #[cfg(windows)]
+    let menu = menu.child(bounded_menu_button("remote-qr-choice", "Remote Control", "windows-app", choose(Page::RemoteQr)));
+    view.child(menu.child(bounded_menu_button("offline", "Offline file", "qr", choose(Page::Offline))))
 }
 
 fn action_row(key: impl Into<String>, action: impl Fn(&mut State, &mut Tx) + 'static) -> El {
@@ -349,6 +489,7 @@ pub fn folder_cover(pixels: Option<&rune::Pixels>) -> El {
     }
 }
 
+#[cfg(not(target_os = "android"))]
 pub fn folder_tile(entry: &Entry, cover: El, action: impl Fn(&mut State, &mut Tx) + 'static) -> El {
     entry_tile_with_cover(entry, cover, None)
         .key(format!("open-{}", entry.path))
@@ -659,6 +800,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     set_dark_mode(state.dark_mode);
     let mobile = cfg!(target_os = "android");
     let [top, right, bottom, left] = cx.safe_area();
+    #[cfg(windows)]
+    if let Some(scanner) = platform::scanner_view(state, [top, right, bottom, left]) {
+        return scanner;
+    }
+    #[cfg(windows)]
+    if let Some(workspace) = platform::workspace_view(state, [top, right, bottom, left]) {
+        return workspace;
+    }
     let (width, height) = cx.window_size();
     let width = width - left - right;
     let with_rail = !mobile && width >= 820.0;
@@ -679,7 +828,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     };
     cx.focus_ring(2.0, 3.0, accent());
     let (status, active) = platform::status(state);
-    let topbar = row()
+    let party = platform::party_name(state);
+    let mut topbar = row()
+        .key("molo-topbar")
         .w_full()
         .h(54.0)
         .px(15.0)
@@ -695,23 +846,40 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
                 .child(glyph("share", 19.0, on_accent())),
         )
         .child(label("Molo Share", 16.0, ink()))
-        .child(spacer())
         .child(
             row()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
                 .center_y()
-                .gap(5.0)
-                .px(8.0)
-                .h(25.0)
-                .radius(12.0)
-                .fill(if active { jade() } else { paper() })
-                .child(el().size(6.0, 6.0).radius(3.0).fill(if active {
-                    accent()
-                } else {
-                    muted()
-                }))
-                .child(label(status, 11.0, ink())),
+                .justify_end()
+                .child(row().min_w(0.0).max_w(width.min(440.0) * 0.4)
+                    .center_y().gap(5.0).px(8.0).h(25.0).radius(12.0)
+                    .fill(if active { jade() } else { paper() })
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(if active { accent() } else { muted() }))
+                    .child(label(party.as_deref().unwrap_or(status), 11.0, ink()).truncate())),
         );
+    #[cfg(not(target_os = "android"))]
+    if party.is_some() {
+        topbar = topbar.child(button(
+            "disconnect-party", "Disconnect", "", false, platform::disconnect_party,
+        ).h(34.0).px(9.0));
+    }
 
+    #[cfg(target_os = "android")]
+    {
+        topbar = topbar.child(icon_button("phone-inbox", "Inbox", "inbox", platform::open_inbox))
+            .child(icon_button("phone-settings", "Settings", "settings", |state, tx| {
+                platform::open_page(state, tx, Page::Preferences);
+            }));
+    }
+
+    #[cfg(target_os = "android")]
+    let tabs = [
+        (Page::Connect, "connect", "Connect", "scan"),
+        (Page::Host, "host", "Host", "wifi"),
+    ];
+    #[cfg(not(target_os = "android"))]
     let tabs = [
         (Page::Connect, "connect", "Connect", "scan"),
         (Page::Files, "files", "Files", "folder"),
@@ -733,9 +901,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .fill(rail())
     };
     for (page, key, title, shape) in tabs {
+        #[cfg(target_os = "android")]
+        let selected = state.page == page
+            || (page == Page::Connect && state.page == Page::Files)
+            || (page == Page::Host && state.page == Page::Offline);
+        #[cfg(not(target_os = "android"))]
         let selected = state.page == page || page == Page::Connect
-            && matches!(state.page, Page::Offline | Page::Transfers);
+            && (state.page == Page::Transfers || state.page.is_qr_detail());
         let select = move |state: &mut State, tx: &mut Tx| {
+            #[cfg(target_os = "android")]
+            platform::open_page(state, tx, page);
+            #[cfg(not(target_os = "android"))]
             if state.page != page {
                 state.page = page;
                 state.notice = None;
@@ -799,61 +975,35 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         nav = nav.child(tab.a11y_selected(selected));
     }
 
-    let mut content = col().w_full().gap(8.0);
-    if let Some((notice, error)) = &state.notice {
-        content = content.child(
-            col()
-                .w_full()
-                .radius(12.0)
-                .padding(8.0)
-                .fill(if *error {
-                    error_surface()
-                } else {
-                    accent_surface()
-                })
-                .child(
-                    label(notice, 12.0, if *error { error_text() } else { accent() })
-                        .wrap()
-                        .max_lines(2),
-                ),
-        );
-    }
-    let content = content.child(
-        platform::content(state, workspace)
-            .key(format!("page-{}", state.page as u8))
-            .transition(rune::Transition::none()),
-    );
     // The library scrolls independently of navigation and transfer activity.
-    let content = col()
+    let scroll = col()
         .key("content-scroll")
-        .w_full()
+        .w(0.0)
         .min_h(0.0)
         .grow(1.0)
         .scroll(rune::ScrollSpec::default())
-        .child(content);
-    let content = if gallery.is_empty() {
-        content
-    } else {
-        row()
-            .w_full()
-            .min_h(0.0)
-            .grow(1.0)
-            .gap(6.0)
-            .child(content.w(0.0))
-            .child(alphabet_index(
+        .child(platform::content(state, workspace)
+            .key(format!("page-{}", state.page as u8))
+            .transition(rune::Transition::none()));
+    let mut content = row().key("page-scroll-frame")
+        .w_full().min_h(0.0).grow(1.0).gap(6.0).child(scroll);
+    if !gallery.is_empty() {
+        content = content.child(alphabet_index(
                 gallery,
                 state.gallery_letter,
                 height - top - bottom < 460.0,
-            ))
-    };
+            ).key("file-letter-index"));
+    }
 
-    let mut layout = col().w_full().grow(1.0).min_h(0.0).gap(8.0).padding(10.0);
+    let nav = nav.key("primary-navigation");
+    let mut layout = col().key("main-layout").w_full().grow(1.0).min_h(0.0).gap(8.0).padding(10.0);
     if with_rail {
-        let mut center = col().w(0.0).grow(1.0).h_full().gap(8.0).child(content);
+        let mut center = col().key("main-center").w(0.0).grow(1.0).h_full().gap(8.0).child(content);
         if !activity_rail {
-            center = center.child(platform::activity(state, true));
+            center = center.child(platform::activity(state, true).key("main-activity"));
         }
         let mut main = row()
+            .key("main-columns")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -861,20 +1011,22 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             .child(nav)
             .child(center);
         if activity_rail {
-            main = main.child(platform::activity(state, false).w(228.0).self_start());
+            main = main.child(platform::activity(state, false).key("main-activity").w(228.0).self_start());
         }
         layout = layout.child(main);
     } else {
         if mobile {
-            layout = layout
-                .child(content)
-                .child(platform::activity(state, true))
-                .child(nav);
+            layout = layout.child(content);
+            #[cfg(target_os = "android")]
+            if platform::has_activity(state) {
+                layout = layout.child(platform::activity(state, true).key("main-activity"));
+            }
+            layout = layout.child(nav);
         } else {
             layout = layout
                 .child(nav)
                 .child(content)
-                .child(platform::activity(state, true));
+                .child(platform::activity(state, true).key("main-activity"));
         }
     }
 
@@ -888,9 +1040,35 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pr(right)
         .child(topbar);
     #[cfg(windows)]
-    let view = if let Some(remote) = platform::remote_indicator(state) { view.child(remote) } else { view };
-    let view = view.child(layout);
+    let view = if let Some(remote) = platform::remote_indicator(state) { view.child(remote.key("remote-indicator")) } else { view };
+    let mut view = view.child(layout);
+    if let Some(message) = platform::direct_notice_text(state) {
+        view = view.child(row().key("direct-notice").role("status")
+            .anchored_fit("molo-topbar", rune::Side::Bottom, rune::Align::Start, 6.0)
+            .transition(rune::Transition::none())
+            .w((width - 20.0).clamp(120.0, 390.0)).padding(8.0).gap(8.0).center_y().radius(12.0)
+            .fill(accent_surface()).border(1.0, outline())
+            .child(label(message, 13.0, ink()).w(0.0).grow(1.0).min_w(0.0).wrap().wrap_anywhere().max_lines(3))
+            .child(button("open-direct-notice", "View file", "", true, platform::open_direct_notice))
+            .child(icon_button("dismiss-direct-notice", "Dismiss direct file notification", "stop", platform::dismiss_direct_notice).size(32.0, 32.0)));
+    }
+    if let Some((notice, error)) = &state.notice {
+        view = view.child(row().key("top-notice").role("status")
+            .anchored_fit("molo-topbar", rune::Side::Bottom, rune::Align::End, 6.0)
+            .transition(rune::Transition::none())
+            .w((width - 20.0).clamp(120.0, 375.0)).padding(8.0).gap(5.0).center_y().radius(12.0)
+            .fill(if *error { error_surface() } else { accent_surface() })
+            .border(1.0, outline())
+            .child(label(notice, 12.0, if *error { error_text() } else { accent() })
+                .w(0.0).grow(1.0).min_w(0.0).wrap().wrap_anywhere().max_lines(3))
+            .child(icon_button("dismiss-notice", "Dismiss message", "stop", |state, _| state.notice = None)
+                .size(32.0, 32.0)));
+    }
+    #[cfg(not(target_os = "android"))]
+    let view = generate_qr_menu(state, view);
     #[cfg(not(target_os = "android"))]
     let view = platform::inbox_menu(state, view);
+    #[cfg(windows)]
+    let view = platform::camera_menu(state, view);
     view
 }

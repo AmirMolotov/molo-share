@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#eeedf8">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -11,44 +11,72 @@
   <link rel="manifest" href="/app/manifest.webmanifest">
   <link rel="apple-touch-icon" href="/app/icon-180.png">
   <link rel="icon" href="/app/icon-192.png">
-  <link rel="stylesheet" href="/app/app.css">
+  <link rel="stylesheet" href="/app/app-0233.css">
   <script defer src="/app/qr-libs.js"></script>
-  <script type="module" src="/app/app.js"></script>
+  <script type="module" src="/app/app-0233.js"></script>
 </head>
 <body>
   <header class="topbar">
     <span class="brand-icon" data-icon="share" aria-hidden="true"></span>
-    <strong>Molo Share</strong>
-    <span id="connection" class="connection">Disconnected</span>
+    <div class="identity">
+      <strong>Molo Share</strong>
+      <div class="party-line">
+        <span id="connection" class="connection" role="status">Disconnected</span>
+        <button type="button" id="disconnect" hidden>Disconnect</button>
+      </div>
+    </div>
+    <div class="qr-tabs">
+      <button type="button" id="scan-qr" aria-pressed="false"><span data-icon="scan"></span>Scan QR</button>
+      <button type="button" id="generate-qr" aria-haspopup="dialog" aria-pressed="false"><span data-icon="qr"></span>Generate QR</button>
+    </div>
   </header>
   <div class="workspace">
     <nav class="tabs" aria-label="Molo Share">
       <button type="button" data-tab="files" aria-current="page"><span data-icon="folder"></span>Files</button>
-      <button type="button" data-tab="optical"><span data-icon="qr"></span>Offline QR</button>
+      <button type="button" data-tab="party-workspace"><span data-icon="nearby"></span>Workspaces</button>
       <button type="button" data-tab="nearby"><span data-icon="nearby"></span>Nearby</button>
       <button type="button" data-tab="settings"><span data-icon="settings"></span>Settings</button>
     </nav>
     <main id="workspace">
       <section id="files" class="page" aria-label="Files">
-        <header class="library">
+        <div id="party-welcome" class="panel party-welcome">
+          <div class="party-mark" data-icon="nearby" aria-hidden="true"></div>
+          <div>
+            <h1>Join a sharing party</h1>
+            <p>Use an invite from someone on the same Wi-Fi to share files with the party or send them to a device.</p>
+          </div>
+          <button type="button" class="primary" id="open-invite">Enter invite link</button>
+        </div>
+        <header class="library" id="library" hidden>
           <div class="library-heading">
             <button type="button" id="up" class="icon" data-icon="back" aria-label="Up a folder" hidden></button>
-            <div class="library-title"><h1 id="folder">Shared files</h1><p id="file-count"></p></div>
+            <div class="library-title"><h1 id="folder" tabindex="-1">Shared files</h1><p id="file-count"></p></div>
+            <button type="button" id="download-folder" class="icon" data-icon="download" aria-label="Download current folder as ZIP" hidden></button>
             <button type="button" id="refresh" class="icon" data-icon="refresh" aria-label="Refresh files" hidden></button>
-            <button type="button" id="pair" class="icon" data-icon="scan" aria-label="Pair a device"></button>
+            <label class="button primary" id="send" hidden><span data-icon="upload"></span><span id="send-label">Share files</span><input type="file" id="upload" multiple class="file-input"></label>
           </div>
-          <label class="button primary" id="send" hidden><span data-icon="upload"></span>Send files<input type="file" id="upload" multiple class="file-input"></label>
+          <div class="library-tools" id="party-bar" hidden>
+            <button type="button" id="open-party-files">Shared and direct files</button>
+            <button type="button" id="party-details"><span data-icon="nearby"></span>Party details</button>
+            <div id="file-jump" hidden><select id="alphabet" aria-label="Jump to a letter"></select></div>
+          </div>
         </header>
-        <p id="file-status" class="message" role="status">Open a Molo Share pairing link or connect a device.</p>
-        <div class="gallery">
-          <ul id="items" class="grid" aria-label="Shared files"></ul>
-          <div id="alphabet" class="alphabet" aria-label="Jump to a letter" hidden></div>
-          <output id="letter" class="letter" hidden></output>
-        </div>
+        <p id="file-status" class="message" role="status"></p>
+        <ul id="items" class="grid" aria-label="Shared files"></ul>
       </section>
-      <section id="optical" class="page" aria-label="Offline QR" hidden>
-        <h1>Offline QR</h1>
-        <div class="panel stack">
+      <section id="optical" class="page" aria-label="Generate QR" hidden>
+        <h1>Generate QR</h1>
+        <div class="panel stack" id="party-qr" data-qr-panel="party" hidden>
+          <h2 id="party-qr-heading">Party invite</h2>
+          <canvas id="pair-code" class="pair-code" aria-label="Current share QR"></canvas>
+          <a id="visible-invite-link"></a>
+        </div>
+        <div class="panel stack" data-qr-panel="browser" hidden>
+          <h2>Browser to browser</h2>
+          <p id="peer-note" class="quiet">Connect two browsers on the same Wi‑Fi to send files directly.</p>
+          <div class="actions"><button type="button" id="peer-create">Create invite</button></div>
+        </div>
+        <div class="panel stack" data-qr-panel="offline" hidden>
           <h2>Send by camera</h2>
           <label class="button primary file-action"><span data-icon="upload"></span>Choose a file<input id="qr-file" type="file" class="file-input"></label>
           <div class="settings-line"><label for="fps">Frames per second</label><input id="fps" type="number" min="1" max="60" value="12" inputmode="numeric"></div>
@@ -57,26 +85,20 @@
           <output id="qr-out-status" role="status" hidden></output>
           <div id="qr-out" class="qr-display" hidden><canvas id="qr-code" aria-label="File transfer QR"></canvas><button type="button" id="qr-play" class="primary">Start playback</button></div>
         </div>
-        <div class="panel stack">
-          <h2>Receive by camera</h2>
-          <button type="button" id="qr-receive"><span data-icon="scan"></span>Scan transfer QR</button>
-          <output id="qr-in-status" role="status"></output>
-        </div>
       </section>
       <section id="nearby" class="page" aria-label="Nearby" hidden>
         <h1>Nearby</h1>
         <form id="pair-form" class="panel stack">
-          <label for="pair-link">Pairing or inbox link</label>
-          <input id="pair-link" type="url" required inputmode="url" autocomplete="off" placeholder="Paste a Molo Share link">
-          <div class="actions"><button type="submit" class="primary">Connect</button><button type="button" id="pair-scan"><span data-icon="scan"></span>Scan QR</button><button type="button" id="disconnect" hidden>Disconnect</button></div>
+          <h2 id="invite-heading">Join a nearby party</h2>
+          <p class="quiet" id="party-guests" hidden></p>
+          <label for="pair-link">Party invite link</label>
+          <input id="pair-link" type="text" required inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type or paste the invite link">
+          <div class="actions"><button type="submit" class="primary" id="join">Connect</button></div>
           <output id="pair-status" role="status"></output>
-          <canvas id="pair-code" class="pair-code" aria-label="Current share QR" hidden></canvas>
-          <button type="button" id="share-link" hidden><span data-icon="share"></span>Share this link</button>
+          <button type="button" id="share-link" hidden><span data-icon="share"></span>Share invite</button>
         </form>
         <div class="panel stack">
           <h2>Browser to browser</h2>
-          <p id="peer-note" class="quiet">Connect two browsers on the same Wi‑Fi to send files directly.</p>
-          <div class="actions"><button type="button" id="peer-create">Create invite</button><button type="button" id="peer-scan"><span data-icon="scan"></span>Scan invite</button></div>
           <form id="peer-form" class="stack"><label for="peer-input">Invite or answer</label><textarea id="peer-input" rows="2" required></textarea><button type="submit">Use code</button></form>
           <canvas id="peer-code" class="pair-code" aria-label="Nearby connection code" hidden></canvas>
           <label id="peer-copy-label" class="stack" hidden>Copy this code<textarea id="peer-copy" readonly rows="2"></textarea></label>
@@ -84,20 +106,58 @@
           <output id="peer-status" role="status"></output>
         </div>
       </section>
+      <section id="party-workspace" class="page" aria-label="Workspaces" hidden>
+        <h1>Workspaces</h1>
+        <p id="workspace-empty" class="quiet">Join a sharing party to see its workspaces.</p>
+        <div id="workspace-tools" class="stack" hidden>
+          <div class="actions" role="group" aria-label="File workspace">
+            <button type="button" id="send-all" aria-pressed="true" class="primary">Shared</button>
+            <button type="button" id="send-direct" aria-pressed="false">Direct</button>
+          </div>
+          <section class="panel stack">
+            <h2 id="workspace-file-heading">Shared files</h2>
+            <label id="workspace-recipient-label" class="stack" hidden>Receiving device<select id="workspace-recipient"></select></label>
+            <label class="button primary file-action"><span data-icon="upload"></span><span id="workspace-send-label">Share a file</span><input id="workspace-file" type="file" class="file-input" disabled></label>
+            <ul id="workspace-files" class="workspace-list"></ul>
+            <output id="workspace-status" role="status"></output>
+          </section>
+          <section class="panel stack">
+            <h2>Connected devices</h2>
+            <ul id="workspace-devices" class="workspace-list"></ul>
+          </section>
+          <section class="panel stack">
+            <h2>Relay graph</h2>
+            <form id="workspace-relay-form" class="stack" hidden>
+              <label for="workspace-relay-link">Other group’s party invite</label>
+              <input id="workspace-relay-link" type="url" required autocomplete="off">
+              <div class="actions"><button type="submit">Link group</button></div>
+            </form>
+            <div id="workspace-graph" class="workspace-graph" aria-label="Linked groups"></div>
+            <output id="workspace-graph-status" role="status"></output>
+          </section>
+          <section class="panel stack">
+            <h2>Notifications</h2>
+            <ul id="workspace-notifications" class="workspace-list" aria-live="polite"></ul>
+          </section>
+        </div>
+      </section>
       <section id="settings" class="page" aria-label="Settings" hidden>
         <h1>Settings</h1>
         <div class="panel stack">
           <div class="settings-line"><label for="theme">Appearance</label><select id="theme"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></div>
           <button type="button" id="notifications" hidden>Enable notifications</button>
-          <p id="install" class="quiet">On iPhone, use Safari’s Share menu and choose Add to Home Screen.</p>
-          <p id="secure-note" class="quiet" hidden>Live camera scanning and offline storage require a trusted HTTPS address. On Wi‑Fi, scan the pairing QR with your phone’s Camera app.</p>
+          <p id="install" class="quiet" hidden>On iPhone, use Safari’s Share menu and choose Add to Home Screen.</p>
+          <p id="secure-note" class="quiet" hidden>Live camera scanning and offline storage require a trusted HTTPS or localhost address. On Wi‑Fi, scan the pairing QR with your phone’s Camera app.</p>
         </div>
       </section>
     </main>
     <aside class="activity" aria-label="Activity">
-      <h2>Activity</h2>
-      <p class="quiet" id="empty-activity">No transfers yet.</p>
-      <ul id="activity"></ul>
+      <h2 class="activity-title">Activity</h2>
+      <button type="button" id="toggle-activity" aria-expanded="false" aria-controls="activity-content">Activity<span id="activity-count" hidden></span><span class="activity-chevron" data-icon="chevron"></span></button>
+      <div id="activity-content">
+        <p class="quiet" id="empty-activity">No transfers yet.</p>
+        <ul id="activity"></ul>
+      </div>
     </aside>
   </div>
   <dialog id="viewer" class="viewer" aria-labelledby="viewer-title">
@@ -113,12 +173,59 @@
     </div>
     <p id="viewer-error" role="status" hidden>This format could not play in the browser. <a id="viewer-download">Download file</a></p>
   </dialog>
+  <dialog id="generate-options" aria-labelledby="generate-title">
+    <div class="stack">
+      <div class="settings-line"><h2 id="generate-title">Generate QR</h2><button class="icon" type="button" id="generate-close" data-icon="close" aria-label="Close QR options"></button></div>
+      <button type="button" data-generate="party">Party invite</button>
+      <button type="button" data-generate="offline">Offline file</button>
+      <button type="button" data-generate="browser">Browser to browser</button>
+    </div>
+  </dialog>
+  <dialog id="remote-link-dialog" aria-labelledby="remote-link-title">
+    <div class="stack">
+      <div class="settings-line"><h2 id="remote-link-title">Remote Control</h2><button class="icon" type="button" id="remote-link-close" data-icon="close" aria-label="Close Remote Control prompt"></button></div>
+      <p id="remote-link-status"></p>
+      <button id="remote-link-browser" type="button" class="primary" hidden>Control in browser</button>
+      <a id="remote-link-https" class="button" hidden>Open trusted HTTPS link</a>
+      <a id="remote-link-local" class="button" hidden>Use this PC’s Molo Share</a>
+      <a id="remote-link-open" class="button primary">Open Remote Control</a>
+    </div>
+  </dialog>
+  <dialog id="browser-remote" aria-labelledby="browser-remote-title">
+    <div class="stack">
+      <div class="settings-line"><h2 id="browser-remote-title">Remote Control</h2><button id="remote-browser-close" type="button">Disconnect</button></div>
+      <select id="remote-display" aria-label="Windows display" hidden></select>
+      <p id="remote-screen-status" role="status"></p>
+      <canvas id="remote-screen" tabindex="0" aria-label="Windows desktop. Focus to use the keyboard and pointer." hidden></canvas>
+    </div>
+  </dialog>
+  <output id="app-toast" role="status" hidden></output>
+  <div id="direct-alert" hidden>
+    <span id="direct-message" role="status"></span>
+    <button id="direct-view" class="primary" type="button">View file</button>
+    <button id="direct-dismiss" class="icon" data-icon="close" type="button" aria-label="Dismiss direct file notification"></button>
+  </div>
   <dialog id="scanner" aria-labelledby="scan-title">
     <div class="stack">
       <div class="settings-line"><h2 id="scan-title">Scan QR</h2><button class="icon" type="button" id="scan-close" data-icon="close" aria-label="Close scanner"></button></div>
-      <video id="camera" muted autoplay playsinline hidden></video>
+      <div id="scan-preview" hidden>
+        <video id="camera" muted autoplay playsinline hidden></video>
+        <div id="scan-guides" aria-hidden="true" hidden><i></i><i></i><i></i><i></i></div>
+      </div>
+      <div id="webcam-controls" class="stack" hidden>
+        <label for="scan-camera">Webcam</label>
+        <select id="scan-camera"></select>
+        <div class="actions">
+          <button type="button" id="scan-camera-start" class="primary">Start camera</button>
+          <button type="button" id="scan-camera-find">Find webcams</button>
+        </div>
+      </div>
       <canvas id="scan-canvas" hidden></canvas>
       <output id="scan-status" role="status"></output>
+      <div class="actions scan-actions">
+        <button type="button" id="scan-action" class="primary" hidden></button>
+        <button type="button" id="scan-again" hidden>Scan another QR</button>
+      </div>
       <button type="button" id="qr-repair" hidden>Recover missing frames over Wi‑Fi</button>
       <label id="scan-still" class="button" hidden>Scan a photo<input id="scan-image" type="file" accept="image/*" capture="environment" class="file-input"></label>
     </div>

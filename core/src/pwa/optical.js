@@ -1,8 +1,20 @@
 import { activity, amount, byId, makeSink, note, received, safeName, token } from "./transfers.js";
 
 const scanner = byId("scanner"), camera = byId("camera"), canvas = byId("scan-canvas");
+const preview = byId("scan-preview"), guides = byId("scan-guides");
+const scanAction = byId("scan-action");
+const scanAgain = byId("scan-again");
+const still = byId("scan-still");
+const scanImage = byId("scan-image");
+const webcamControls = byId("webcam-controls"), webcam = byId("scan-camera");
+const startWebcam = byId("scan-camera-start"), findWebcams = byId("scan-camera-find");
 const pixels = canvas.getContext("2d", { willReadFrequently: true });
 let scanId = 0, stream, handler, onStop, scanning = false;
+let awaitingChoice = false;
+let startingCamera = false;
+const scanPrompt = () => navigator.mediaDevices?.getUserMedia
+  ? "Point the camera at a party invite, Remote Control code, or offline transfer."
+  : "Choose a photo of a Molo Share QR.";
 
 export function drawCode(surface, content) {
   const qr = window.qrcode(0, "M");
@@ -20,52 +32,200 @@ export function drawCode(surface, content) {
 }
 
 function decode(source, width, height) {
-  const scale = Math.min(1, 960 / Math.max(width, height));
+  const scale = Math.min(1, 1280 / Math.max(width, height));
   canvas.width = Math.max(1, Math.round(width * scale));
   canvas.height = Math.max(1, Math.round(height * scale));
   pixels.drawImage(source, 0, 0, canvas.width, canvas.height);
   const image = pixels.getImageData(0, 0, canvas.width, canvas.height);
   return window.jsQR(image.data, image.width, image.height, { inversionAttempts: "dontInvert" })?.data;
 }
-async function deliver(text) {
-  if (!text || scanning || !handler) return;
+async function performScan(work) {
+  if (scanning || !scanner.open) return;
   const id = scanId;
   scanning = true;
   try {
-    if (await handler(text) && id === scanId && scanner.open) scanner.close();
+    if (await work() && id === scanId && scanner.open) scanner.close();
   } catch (error) {
-    if (id === scanId) note(byId("scan-status"), error.message, true);
+    if (id === scanId && scanner.open) note(byId("scan-status"), error.message, true);
   } finally { scanning = false; }
 }
-export async function scanQr(title, accept, cancel, still = true) {
-  if (scanner.open) return;
+
+function clearScanAction() {
+  awaitingChoice = false;
+  guides.hidden = camera.hidden;
+  scanAction.hidden = true;
+  scanAction.onclick = null;
+  scanAgain.hidden = true;
+  scanImage.disabled = false;
+}
+
+export function offerScanAction(message, label, action) {
+  awaitingChoice = true;
+  guides.hidden = true;
+  note(byId("scan-status"), message);
+  scanAction.textContent = label;
+  scanAction.hidden = false;
+  scanAgain.hidden = false;
+  scanImage.disabled = true;
+  scanAction.onclick = () => performScan(async () => {
+    const id = scanId;
+    scanAction.disabled = true;
+    scanAgain.disabled = true;
+    try {
+      const done = await action();
+      if (id === scanId) clearScanAction();
+      return done;
+    } finally {
+      scanAction.disabled = false;
+      scanAgain.disabled = false;
+    }
+  });
+}
+
+scanAgain.onclick = () => {
+  clearScanAction();
+  note(byId("scan-status"), scanPrompt());
+};
+
+function deliver(text) {
+  if (text && handler && !awaitingChoice) return performScan(() => handler(text));
+}
+
+export async function scanQr(accept, cancel, options = {}) {
+  if (scanner.open || handler) return;
   const id = ++scanId;
   handler = accept;
   onStop = cancel;
   camera.hidden = true;
-  byId("scan-still").hidden = !still;
-  byId("scan-title").textContent = title;
+  preview.hidden = true;
+  webcamControls.hidden = true;
+  still.hidden = false;
+  clearScanAction();
   scanner.showModal();
-  if (!navigator.mediaDevices?.getUserMedia) {
-    note(byId("scan-status"), still ? "Choose a photo of the QR, or scan with the phone’s Camera app."
-      : "Open the saved app from a trusted HTTPS address to scan a QR video.", !still);
+  if (options.photo || !navigator.mediaDevices?.getUserMedia) {
+    note(byId("scan-status"), options.photo ? "Choose a photo containing a Molo Share QR."
+      : "Choose a photo of a QR. Live scanning requires HTTPS or localhost.");
     return;
   }
-  note(byId("scan-status"), "Point the camera at the QR code.");
+  if (options.camera) {
+    note(byId("scan-status"), "Opening " + options.camera + "…");
+    // The Windows host initially loads this document in a hidden WebView.
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (id !== scanId || !scanner.open) return;
+    await openChosenWebcam(id, options.camera);
+  } else {
+    webcamControls.hidden = false;
+    await listWebcams(id).catch(() => {});
+    if (id === scanId && scanner.open) note(byId("scan-status"), "Choose a webcam to start scanning.");
+  }
+}
+
+function sameWebcam(label, name) {
+  const normalize = value => value.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const wanted = normalize(name);
+  return wanted.length > 0 && normalize(label).includes(wanted);
+}
+
+function matchingCamera(name) {
+  return Array.from(webcam.options).find(option =>
+    option.dataset.named && option.value && sameWebcam(option.textContent, name));
+}
+
+async function openChosenWebcam(id, name) {
+  let probe;
   try {
-    const opened = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 } } });
+    await listWebcams(id).catch(() => {});
+    if (id !== scanId || !scanner.open) return;
+    let match = matchingCamera(name);
+    if (!match) {
+      // Labels are withheld until the origin has camera permission.
+      probe = await navigator.mediaDevices.getUserMedia({ audio: false, video: { width: { ideal: 1280 } } });
+      if (id !== scanId || !scanner.open) return;
+      if (sameWebcam(probe.getVideoTracks()[0]?.label || "", name)) {
+        const selected = probe;
+        probe = null;
+        await showWebcam(id, "", selected, name);
+        return;
+      }
+      await listWebcams(id);
+      match = matchingCamera(name);
+    }
+    if (id !== scanId || !scanner.open) return;
+    if (!match) throw new Error("Webcam name unavailable");
+    probe?.getTracks().forEach(track => track.stop());
+    probe = null;
+    await showWebcam(id, match.value, null, name);
+  } catch {
+    if (id === scanId && scanner.open) cameraError(name);
+  } finally {
+    probe?.getTracks().forEach(track => track.stop());
+  }
+}
+
+async function listWebcams(id) {
+  const entries = await navigator.mediaDevices.enumerateDevices?.() || [];
+  if (id !== scanId || !scanner.open) return;
+  const devices = entries.filter(device => device.kind === "videoinput");
+  webcam.replaceChildren(new Option("System default", ""), ...devices.filter(device => device.deviceId).map((device, index) => {
+    const option = new Option(device.label || "Webcam " + (index + 1), device.deviceId);
+    if (device.label) option.dataset.named = "true";
+    return option;
+  }));
+}
+
+function cameraBusy(value) {
+  startingCamera = value;
+  webcam.disabled = startWebcam.disabled = findWebcams.disabled = value;
+}
+
+async function findCameraLabels(id) {
+  if (startingCamera || !scanner.open) return;
+  cameraBusy(true);
+  try {
+    const probe = await navigator.mediaDevices.getUserMedia({ audio: false, video: true });
+    try { await listWebcams(id); }
+    finally { probe.getTracks().forEach(track => track.stop()); }
+  } catch {
+    if (id === scanId && scanner.open) note(byId("scan-status"), "Could not list webcams. Check camera permissions or scan from a photo.", true);
+    return;
+  } finally { if (id === scanId) cameraBusy(false); }
+  if (id !== scanId || !scanner.open) return;
+  note(byId("scan-status"), "Choose a webcam to start scanning.");
+}
+
+function cameraError(name) {
+  note(byId("scan-status"), name
+    ? "Could not open " + name + ". Check Windows camera access or close the scanner to pick another webcam."
+    : "Could not start this webcam. Check camera permissions, choose another webcam, or scan a photo.", true);
+}
+
+async function showWebcam(id, deviceId, existing, chosenName) {
+  if (startingCamera || !scanner.open) {
+    existing?.getTracks().forEach(track => track.stop());
+    return;
+  }
+  cameraBusy(true);
+  try {
+    const video = { width: { ideal: 1280 }, ...(deviceId
+      ? { deviceId: { exact: deviceId } } : { facingMode: { ideal: "environment" } }) };
+    const opened = existing ?? await navigator.mediaDevices.getUserMedia({ audio: false, video });
     if (scanId !== id || !scanner.open) {
       opened.getTracks().forEach(track => track.stop());
       return;
     }
     stream = opened;
     camera.srcObject = stream;
-    camera.hidden = false;
     await camera.play();
+    if (id !== scanId || !scanner.open) return;
+    camera.hidden = false;
+    preview.hidden = false;
+    guides.hidden = awaitingChoice;
+    webcamControls.hidden = true;
+    note(byId("scan-status"), scanPrompt());
     let previous = 0;
     const tick = now => {
       if (id !== scanId || !scanner.open) return;
-      if (!scanning && camera.videoWidth && now - previous >= 30 && camera.readyState >= 2) {
+      if (!scanning && !awaitingChoice && camera.videoWidth && now - previous >= 30 && camera.readyState >= 2) {
         previous = now;
         deliver(decode(camera, camera.videoWidth, camera.videoHeight));
       }
@@ -73,32 +233,44 @@ export async function scanQr(title, accept, cancel, still = true) {
     };
     requestAnimationFrame(tick);
   } catch {
-    if (id === scanId) note(byId("scan-status"), "Camera access is unavailable. Check Safari’s camera permission.", true);
-  }
+    if (id === scanId && scanner.open) {
+      stream?.getTracks().forEach(track => track.stop());
+      stream = camera.srcObject = null;
+      cameraError(chosenName);
+    }
+  } finally { if (id === scanId) cameraBusy(false); }
 }
+startWebcam.onclick = () => showWebcam(scanId, webcam.value);
+findWebcams.onclick = () => findCameraLabels(scanId);
 scanner.addEventListener("close", () => {
   scanId++;
+  cameraBusy(false);
   handler = null;
+  clearScanAction();
   const cancel = onStop;
   onStop = null;
   stream?.getTracks().forEach(track => track.stop());
   stream = camera.srcObject = null;
+  camera.hidden = preview.hidden = guides.hidden = true;
   cancel?.();
 });
 byId("scan-close").onclick = () => scanner.close();
-byId("scan-image").onchange = async event => {
+scanImage.onchange = async event => {
   const file = event.target.files[0];
   event.target.value = "";
   if (!file) return;
+  const id = scanId;
   const url = URL.createObjectURL(file), image = new Image();
   try {
     image.src = url;
     await image.decode();
+    if (id !== scanId || !scanner.open) return;
     const text = decode(image, image.naturalWidth, image.naturalHeight);
     if (!text) throw new Error("No QR code found in that photo.");
     await deliver(text);
-  } catch (error) { note(byId("scan-status"), error.message, true); }
-  finally { URL.revokeObjectURL(url); }
+  } catch (error) {
+    if (id === scanId && scanner.open) note(byId("scan-status"), error.message, true);
+  } finally { URL.revokeObjectURL(url); }
 };
 
 async function digest(blob) {
@@ -111,7 +283,7 @@ async function digest(blob) {
   }
 }
 function base64(bytes) {
-  return btoa(String.fromCharCode(...bytes));
+  return btoa(String.fromCharCode(...bytes)).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
 }
 function ownManifest(file, hash, chunkBytes) {
   const encoded = new TextEncoder();
@@ -129,6 +301,15 @@ function manifestFrom(frame) {
     throw new Error("This QR transfer has invalid file information.");
   }
   return { ...frame, chunk_bytes: frames };
+}
+function parseTransferCode(text) {
+  const setup = text.startsWith("MOLOSTART:");
+  if (text.length > 2400) throw new Error("This QR transfer frame is too large.");
+  const frame = JSON.parse(text.slice(setup ? 10 : 6));
+  if (!frame || (!setup && frame.t !== "m" && frame.t !== "c")) {
+    throw new Error("This QR transfer frame is invalid.");
+  }
+  return { setup, frame };
 }
 const chunks = manifest => Math.ceil(manifest.bytes / manifest.chunk_bytes);
 const fps = () => Math.min(60, Math.max(1, Math.round(Number(byId("fps").value) || 12)));
@@ -216,16 +397,17 @@ export function setupOptical(resolveRepair, openSaved) {
   };
 
   const repairButton = byId("qr-repair");
-  const opticalStatus = byId("qr-in-status");
   async function stopScanning() {
     clearInterval(run);
     run = null;
     repairButton.hidden = true;
-    if (receive && !receive.finished) {
-      const interrupted = receive;
-      receive = null;
-      await interrupted.sink.discard();
-      interrupted.row.finish("Scan canceled");
+    const interrupted = receive;
+    receive = null;
+    if (interrupted && !interrupted.finished) {
+      try {
+        await interrupted.sink.discard();
+        interrupted.row.finish("Scan canceled");
+      } catch (error) { interrupted.row.finish(error.message, true); }
     }
   }
   async function acceptChunk(frame, current) {
@@ -234,7 +416,7 @@ export function setupOptical(resolveRepair, openSaved) {
         current.seen.has(frame.index)) return;
     if (typeof frame.data !== "string" || frame.data.length > 800) throw new Error("Invalid QR chunk.");
     const offset = frame.index * current.manifest.chunk_bytes;
-    const bytes = Uint8Array.from(atob(frame.data), c => c.charCodeAt(0));
+    const bytes = Uint8Array.from(atob(frame.data.replaceAll("-", "+").replaceAll("_", "/")), c => c.charCodeAt(0));
     if (bytes.length !== Math.min(current.manifest.chunk_bytes, current.manifest.bytes - offset)) throw new Error("Invalid QR chunk length.");
     current.seen.set(frame.index, true);
     try { await current.sink.writeAt(offset, bytes); }
@@ -257,11 +439,9 @@ export function setupOptical(resolveRepair, openSaved) {
         throw new Error("File verification failed. Restart the scan.");
       }
       received(record, current.row, openSaved);
-      note(opticalStatus, record.name + " is ready in Activity.");
     } catch (error) {
       await current.sink.discard();
       current.row.finish(error.message, true);
-      note(opticalStatus, error.message, true);
     }
     return true;
   }
@@ -282,15 +462,12 @@ export function setupOptical(resolveRepair, openSaved) {
       });
       if (!response.ok) return;
       for (const frame of await response.json()) await acceptChunk(frame, current);
-      if (!current.writing && await verify(current) && scanner.open) scanner.close();
+      if (!current.writing && await verify(current) && receive === current && scanner.open) scanner.close();
     } catch { /* The QR stream can fill the same missing chunks. */ }
     finally { current.repairing = false; }
   }
   repairButton.onclick = repair;
-  byId("qr-receive").onclick = () => scanQr("Scan transfer QR", async text => {
-    const setup = text.startsWith("MOLOSTART:");
-    if (text.length > 2400 || !(setup || text.startsWith("MOLO1:"))) return false;
-    const frame = JSON.parse(text.slice(setup ? 10 : 6));
+  async function accept({ setup, frame }) {
     if (!receive && (setup || frame.t === "m")) {
       const manifest = manifestFrom(frame);
       const sink = await makeSink();
@@ -300,22 +477,49 @@ export function setupOptical(resolveRepair, openSaved) {
       receive = { manifest, sink, row, repair: repairAddress, bytes: 0, seen: new ChunkMap(), firstMissing: 0, lastRead: 0 };
       row.update(0, manifest.bytes, true);
       row.actions.append(Object.assign(document.createElement("button"), { type: "button", textContent: "Cancel", onclick: () => scanner.close() }));
+      const manualStart = "Ready to receive " + manifest.name + ". Start playback on the sender.";
+      note(byId("scan-status"), setup
+        ? (repairAddress ? "Starting playback on the sender…" : manualStart)
+        : "Receiving " + manifest.name + ". Waiting for the remaining frames…");
       if (repairAddress) {
         repairButton.hidden = false;
         nextRepair = performance.now() + 3800;
-        if (setup) fetch(new URL("start", repairAddress), { method: "POST" }).catch(() => {});
+        const current = receive;
+        if (setup) {
+          fetch(new URL("start", repairAddress), { method: "POST", signal: AbortSignal.timeout(6000) })
+            .then(response => { if (!response.ok) throw new Error("Could not start playback."); })
+            .catch(() => {
+              if (scanner.open && receive === current && !current.bytes && !current.finished) {
+                note(byId("scan-status"), manualStart);
+              }
+            });
+        }
         run = setInterval(() => { if (performance.now() >= nextRepair) repair(); }, 1800);
       }
-      note(byId("scan-status"), repairAddress ? "Waiting for data frames…" : "Ask the sender to start playback.");
     }
     const current = receive;
-    if (!current) return false;
+    if (!current) {
+      note(byId("scan-status"), "Offline transfer detected. Waiting for file details…");
+      return false;
+    }
     current.writing = true;
     try { if (!setup) await acceptChunk(frame, current); }
     finally { current.writing = false; }
     return !current.repairing && await verify(current);
-  }, () => {
-    stopScanning();
-    receive = null;
-  }, false);
+  }
+  return {
+    scan(text) {
+      const code = parseTransferCode(text);
+      if (receive) return accept(code);
+      if (!code.setup && code.frame.t === "c") {
+        note(byId("scan-status"), "Offline transfer detected. Keep the camera on the looping QR for file details.");
+        return false;
+      }
+      const { name } = manifestFrom(code.frame);
+      offerScanAction(`Receive ${name}? Keep the camera on the sender’s screen.`, "Receive file", () => accept(code));
+      return false;
+    },
+    stop: stopScanning,
+    receiving: () => Boolean(receive),
+  };
 }

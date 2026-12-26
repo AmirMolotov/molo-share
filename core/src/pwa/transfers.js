@@ -272,7 +272,7 @@ export async function download(entry, url, openSaved) {
     if (!response.ok || !response.body) throw new Error("The shared file is unavailable.");
     const reader = response.body.getReader();
     const length = response.headers.get("content-length");
-    const total = length === null ? entry.bytes : Number(length);
+    const total = length === null ? (entry.bytes ?? -1) : Number(length);
     let bytes = 0;
     for (;;) {
       const { value, done } = await reader.read();
@@ -281,7 +281,7 @@ export async function download(entry, url, openSaved) {
       bytes += value.byteLength;
       row.update(bytes, total);
     }
-    if (bytes !== total) throw new Error("The download ended early. Try again.");
+    if (total >= 0 && bytes !== total) throw new Error("The download ended early. Try again.");
     received(await sink.complete(entry.name), row, openSaved);
   } catch (error) {
     controller.abort();

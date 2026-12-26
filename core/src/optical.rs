@@ -52,7 +52,7 @@ impl Manifest {
         (self.bytes - index * self.chunk_bytes).min(self.chunk_bytes) as usize
     }
 
-    fn validate(&self) -> Result<()> {
+    pub fn validate(&self) -> Result<()> {
         ensure!(
             FRAME_SIZES.contains(&self.chunk_bytes),
             "Unsupported QR frame size"
