@@ -1351,14 +1351,13 @@ pub fn inbox_menu(state: &State, view: El) -> El {
     };
     let path = path.clone();
     view.child(
-        panel()
+        panel_with_radius(15.0)
             .key("inbox-context-menu")
             .role("menu")
             .anchored_rect([point.x, point.y, 0.0, 0.0], rune::Side::Bottom, rune::Align::Start, 2.0)
             .modal(true, |state: &mut State| state.inbox_menu = None)
             .size(180.0, 54.0)
             .padding(6.0)
-            .radius(15.0)
             .fill(surface())
             .border(1.0, outline())
             .child(button(

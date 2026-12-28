@@ -152,13 +152,21 @@ pub fn icon_badge(name: &str) -> El {
 }
 
 pub fn panel() -> El {
-    col()
+    panel_with_radius(20.0)
+}
+
+pub fn panel_with_radius(radius: f32) -> El {
+    let panel = col()
         .w_full()
         .min_w(0.0)
         .padding(20.0)
         .gap(13.0)
-        .radius(20.0)
-        .fill(surface())
+        .radius(radius)
+        .fill(surface());
+    // The fill rounds only the background. Keep first-frame child paint inside it too.
+    #[cfg(windows)]
+    let panel = panel.clip_rounded(radius);
+    panel
 }
 
 pub fn party_graph(devices: &[String]) -> El {
@@ -1071,4 +1079,27 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     #[cfg(windows)]
     let view = platform::camera_menu(state, view);
     view
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn first_frame_keeps_child_paint_inside_panel_corners() {
+    use rune::{Env, Runtime, render::cpu_boot};
+
+    // At 125% scaling a 16-point foreground tile must not fill the panel's outer corner.
+    let mut rt = Runtime::new((), |_, _| {
+        col().size(80.0, 80.0).fill(Color::BLACK).child(
+            panel().size(80.0, 80.0).padding(0.0)
+                .child(el().size(16.0, 16.0).fill(WHITE)),
+        )
+    }, (80.0, 80.0), Env::new(true, 1.25));
+    rt.frame(0.0);
+    let scene = cpu_boot::Scene::new(
+        &rt.instances, &rt.text.atlas, &rt.images, (100, 100), [0.0; 4],
+    );
+    let mut rgba = vec![0; 100 * 100 * 4];
+    cpu_boot::paint(&scene, &mut cpu_boot::Target::new(&mut rgba, 100, 100), 1).unwrap();
+    let red = |x: usize, y: usize| rgba[4 * (y * 100 + x)];
+    assert_eq!(red(2, 2), 0);
+    assert_eq!(red(15, 15), 255);
 }
