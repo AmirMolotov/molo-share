@@ -23,6 +23,8 @@ Choose **Settings → Appearance** to switch between Light and Dark. Each device
 
 Remote Control uses an encrypted connection on TCP port 48733 and a one-time invitation created on the host. Press **Stop Remote Control** in Windows or disconnect in Android to end it. Use this on your private network. Windows limits control to the regular desktop and can block input to elevated or protected windows.
 
+The Windows and browser viewers target 60 FPS during motion. Android targets about 60 FPS in Fast and Balanced modes. Sharp prioritizes detail. Actual frame rates depend on capture speed, network bandwidth and the viewing device. When the desktop stays still, viewers check less often and the host skips unchanged images.
+
 If Wi-Fi briefly drops while Remote Control is open, Android tries to resume the current session. If the connection stays down, scan a new QR to reconnect.
 
 If the session ends unexpectedly, tap **Copy diagnostics** on the Android Remote Control screen. After leaving that screen, use **Copy Remote Control diagnostics** in **Settings**. On Windows, use the copy icon on the Remote Control card. The reports include connection stages and error types. They omit pairing codes, network addresses, desktop images, and typed text.

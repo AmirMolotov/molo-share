@@ -65,8 +65,8 @@ internal data class RemoteFrame(
 )
 
 internal enum class RemoteQuality(val title: String, val wire: String, val interval: Long) {
-    FAST("Fast · up to 1280 px", "fast", 33),
-    BALANCED("Balanced · up to 1920 px", "balanced", 42),
+    FAST("Fast · up to 1280 px", "fast", 17),
+    BALANCED("Balanced · up to 1920 px", "balanced", 17),
     SHARP("Sharp · up to 2560 px", "sharp", 55),
 }
 
@@ -143,13 +143,30 @@ internal class RemoteConnection(
     private data class Selection(val screen: String?, val quality: RemoteQuality)
     private data class Poll(val selection: Selection, val capture: Boolean, val json: JSONObject)
 
-    private fun request(frameModes: Boolean, lastCapture: Long, lastSelection: Selection?): Poll? = synchronized(lock) {
-        while (!closed.get()) {
+    // Owned by one TLS connection. Both threads access these fields under lock.
+    private class Window {
+        var outstanding = 0
+        var stopped = false
+        var idle = 0
+    }
+
+    private fun request(window: Window, frameModes: Boolean, lastCapture: Long, lastSelection: Selection?): Poll? = synchronized(lock) {
+        while (!closed.get() && !window.stopped) {
+            if (window.outstanding >= (if (frameModes) 2 else 1)) {
+                lock.wait()
+                continue
+            }
             val selection = Selection(screen, quality)
-            val interval = if (frameModes) quality.interval else 83L
+            if (queue.isNotEmpty()) window.idle = 0
+            val interval = when {
+                !frameModes -> 83L
+                window.idle >= 12 -> maxOf(quality.interval, 50L)
+                else -> quality.interval
+            }
             val remaining = interval - (SystemClock.uptimeMillis() - lastCapture)
             val capture = remaining <= 0 || lastSelection != selection
             if (capture || frameModes && queue.isNotEmpty()) {
+                window.outstanding++
                 return@synchronized Poll(selection, capture, requestData(selection, frameModes, capture))
             }
             lock.wait(remaining)
@@ -247,28 +264,54 @@ internal class RemoteConnection(
             tls.soTimeout = 12_000
             var firstFrame = true
             val frameModes = hello.optBoolean("frameModes")
-            var lastCapture = 0L
-            var lastSelection: Selection? = null
-            while (!closed.get()) {
-                val poll = request(frameModes, lastCapture, lastSelection) ?: break
-                if (poll.capture) {
-                    lastCapture = SystemClock.uptimeMillis()
-                    lastSelection = poll.selection
+            val window = Window()
+            // Keep input writable during JPEG transfer and decoding, with bounded backpressure.
+            val sender = Thread({
+                try {
+                    var lastCapture = 0L
+                    var lastSelection: Selection? = null
+                    while (true) {
+                        val poll = request(window, frameModes, lastCapture, lastSelection) ?: break
+                        if (poll.capture) {
+                            lastCapture = SystemClock.uptimeMillis()
+                            lastSelection = poll.selection
+                        }
+                        output.message(poll.json)
+                    }
+                    if (closed.get()) output.message(JSONObject().put("close", true))
+                } catch (error: Exception) {
+                    if (!closed.get()) diagnostics.record("Display request failed", error)
+                    runCatching { plain.close() }
                 }
-                phase = "sending the display request"
-                output.message(poll.json)
-                phase = "reading display metadata"
-                val next = input.displayFrame(frameModes) ?: continue
-                framesReceived++
-                if (firstFrame) {
-                    diagnostics.record("First display response (${next.displays.size} displays, image decoded: ${next.image != null})")
-                    progress(null, true)
-                    firstFrame = false
+            }, "molo-remote-sender")
+            sender.start()
+            try {
+                while (!closed.get()) {
+                    phase = "reading display metadata"
+                    val next = input.displayFrame(frameModes)
+                    synchronized(lock) {
+                        window.outstanding--
+                        window.idle = if (next == null) minOf(12, window.idle + 1) else 0
+                        lock.notifyAll()
+                    }
+                    if (next == null) continue
+                    framesReceived++
+                    if (firstFrame) {
+                        diagnostics.record("First display response (${next.displays.size} displays, image decoded: ${next.image != null})")
+                        progress(null, true)
+                        firstFrame = false
+                    }
+                    phase = "queuing the display frame"
+                    frame(next)
                 }
-                phase = "queuing the display frame"
-                frame(next)
+            } finally {
+                synchronized(lock) {
+                    window.stopped = true
+                    lock.notifyAll()
+                }
+                if (!closed.get()) runCatching { plain.close() }
+                sender.join()
             }
-            runCatching { output.message(JSONObject().put("close", true)) }
         }
     }
 

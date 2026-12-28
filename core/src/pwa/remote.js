@@ -45,13 +45,33 @@ export function startBrowserRemote(code) {
   status.textContent = "Connecting to Windows…";
   dialog.showModal();
 
+  let due = 0, idle = 0, pending = true;
+  const poll = () => {
+    if (pending || session !== current || socket.readyState !== WebSocket.OPEN) return;
+    clearTimeout(current.timer);
+    const now = performance.now();
+    const capture = now >= due;
+    if (!capture && !current.input.length) {
+      current.timer = setTimeout(poll, Math.ceil(due - now));
+      return;
+    }
+    if (current.input.length) {
+      idle = 0;
+      if (!capture) due = Math.min(due, now + 1000 / 60);
+    }
+    if (capture) due = now + (idle >= 12 ? 50 : 1000 / 60);
+    current.capture = capture;
+    current.requested = current.selected;
+    pending = true;
+    socket.send(JSON.stringify({ screen: current.selected, quality: "balanced",
+      input_only: !capture, input: current.input.splice(0, 64) }));
+    current.deadline = setTimeout(() => stop("Windows stopped responding. Open a new Remote Control link."), 15000);
+  };
+  current.wake = () => queueMicrotask(poll);
   const next = () => {
     clearTimeout(current.deadline);
-    current.timer = setTimeout(() => {
-      if (session !== current || socket.readyState !== WebSocket.OPEN) return;
-      socket.send(JSON.stringify({ screen: current.selected, quality: "balanced", input: current.input.splice(0, 64) }));
-      current.deadline = setTimeout(() => stop("Windows stopped responding. Open a new Remote Control link."), 15000);
-    }, 42);
+    pending = false;
+    poll();
   };
   const stop = message => {
     if (session !== current) return;
@@ -80,6 +100,7 @@ export function startBrowserRemote(code) {
         if (frame.ready) { next(); return; }
         if (!Array.isArray(frame.monitors) || !Number.isSafeInteger(frame.jpeg) || frame.jpeg < 0 ||
             frame.jpeg > 4194304 || current.waitingFor) throw new Error();
+        if (current.capture) idle = frame.unchanged ? idle + 1 : 0;
         const monitors = frame.monitors;
         const choices = JSON.stringify(monitors);
         if (choices !== current.choices) {
@@ -112,6 +133,7 @@ export function startBrowserRemote(code) {
         const image = await createImageBitmap(data);
         try {
           if (current !== session) return;
+          if (current.requested !== current.selected) { current.waitingFor = 0; next(); return; }
           if (screen.width !== image.width || screen.height !== image.height) {
             release();
             screen.width = image.width;
@@ -135,10 +157,13 @@ function enqueue(command) {
   if (command.type === "move" && input.at(-1)?.type === "move") input.pop();
   if (input.length >= 128) release();
   input.push(command);
+  session.wake();
 }
 
 function release() {
-  if (session) session.input.splice(0, session.input.length, { type: "release" });
+  if (!session) return;
+  session.input.splice(0, session.input.length, { type: "release" });
+  if (session.enabled) session.wake();
 }
 
 function point(event) {

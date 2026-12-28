@@ -1,4 +1,4 @@
-const cache = "molo-share-pwa-0233";
+const cache = "molo-share-pwa-0235";
 const shell = ["/app/", ...["app-0233.css", "app-0233.js", "remote-0230.js", "workspace-0233.js", "media.js", "transfers.js", "optical-0229.js", "nearby-0229.js", "storage-worker.js", "qr-libs.js",
   "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png"].map(name => "/app/" + name)];
 self.addEventListener("install", event => {

@@ -329,8 +329,40 @@ fn read_frame_image(io: &mut impl Read, length: usize) -> Result<Vec<u8>> {
     Ok(jpeg)
 }
 
+struct ViewerTimer;
+
+impl Drop for ViewerTimer {
+    fn drop(&mut self) {
+        unsafe { windows::Win32::Media::timeEndPeriod(1) };
+    }
+}
+
 fn stream(io: &mut (impl Read + Write), shared: &Shared) -> Result<()> {
-    let decoder = window::Decoder::new()?;
+    // Default Windows timer granularity can round a 17 ms wait up to two 15.6 ms ticks.
+    let _timer = (unsafe { windows::Win32::Media::timeBeginPeriod(1) } == 0)
+        .then(|| ViewerTimer);
+    // A rendezvous allows one transfer during decode, with no queue of stale images.
+    thread::scope(|scope| {
+        let (send, receive) = std::sync::mpsc::sync_channel(0);
+        let decoder = scope.spawn(move || decode_frames(receive, shared));
+        let result = poll_frames(io, shared, send);
+        decoder.join().map_err(|_| anyhow::anyhow!("Display decoder stopped"))??;
+        result
+    })
+}
+
+struct PendingFrame {
+    target: Option<String>,
+    frame: Frame,
+    jpeg: Vec<u8>,
+}
+
+fn poll_frames(
+    io: &mut (impl Read + Write),
+    shared: &Shared,
+    send: std::sync::mpsc::SyncSender<PendingFrame>,
+) -> Result<()> {
+    let mut idle = 0u8;
     let mut next_frame = Instant::now();
     let mut last_target = None;
     loop {
@@ -351,7 +383,18 @@ fn stream(io: &mut (impl Read + Write), shared: &Shared) -> Result<()> {
         let target = view.target.clone();
         let capture = Instant::now() >= next_frame || target != last_target;
         if capture {
-            next_frame = Instant::now() + Duration::from_millis(42);
+            let interval = if idle >= 12 && view.input.is_empty() && target == last_target {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(1) / 60
+            };
+            // Keep a steady cadence through timer jitter. Never queue catch-up frames.
+            let now = Instant::now();
+            next_frame = if target != last_target || now >= next_frame + interval {
+                now + interval
+            } else {
+                next_frame + interval
+            };
             last_target = target.clone();
         }
         let count = view.input.len().min(64);
@@ -366,6 +409,26 @@ fn stream(io: &mut (impl Read + Write), shared: &Shared) -> Result<()> {
         io.flush()?;
         let frame: Frame = read_json(io)?;
         let jpeg = read_frame_image(io, frame.jpeg)?;
+        if count > 0 && !capture {
+            next_frame = Instant::now();
+        }
+        if count > 0 || !frame.unchanged {
+            idle = 0;
+        } else if capture {
+            idle = idle.saturating_add(1);
+        }
+        if send.send(PendingFrame { target, frame, jpeg }).is_err() {
+            return Ok(());
+        }
+    }
+}
+
+fn decode_frames(
+    receive: std::sync::mpsc::Receiver<PendingFrame>,
+    shared: &Shared,
+) -> Result<()> {
+    let decoder = window::Decoder::new()?;
+    for PendingFrame { target, frame, jpeg } in receive {
         let image = (!jpeg.is_empty())
             .then(|| decoder.decode(&jpeg).map(Arc::new))
             .transpose()?;
@@ -395,5 +458,65 @@ fn stream(io: &mut (impl Read + Write), shared: &Shared) -> Result<()> {
             ""
         }
         .into();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streams_ordered_frames_and_input_until_close() -> Result<()> {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let mut client = TcpStream::connect(listener.local_addr()?)?;
+        let (mut host, _) = listener.accept()?;
+        for socket in [&client, &host] {
+            socket.set_nodelay(true)?;
+            socket.set_read_timeout(Some(Duration::from_secs(3)))?;
+        }
+        let mut jpeg = Vec::new();
+        jpeg_encoder::Encoder::new(&mut jpeg, 76)
+            .encode(&[0; 24], 4, 2, jpeg_encoder::ColorType::Rgb)?;
+        let shared = Shared::default();
+        thread::scope(|scope| -> Result<()> {
+            let viewer = scope.spawn(|| stream(&mut client, &shared));
+            let started = Instant::now();
+            let mut captures = 0;
+            let mut released = false;
+            loop {
+                let request: serde_json::Value = read_json(&mut host)?;
+                if request["close"] == true {
+                    break;
+                }
+                let capture = request["input_only"] == false;
+                if capture {
+                    captures += 1;
+                }
+                if !request["input"].as_array().unwrap().is_empty() {
+                    assert_eq!(request["input"][0]["type"], "release");
+                    released = true;
+                }
+                if captures == 1 && capture {
+                    shared.release();
+                }
+                if captures == 61 {
+                    shared.view.lock().unwrap().closed = true;
+                }
+                write_json(&mut host, &json!({
+                    "monitors": [], "selected": "test", "unchanged": !capture,
+                    "jpeg": if capture { jpeg.len() } else { 0 }
+                }))?;
+                if capture {
+                    host.write_all(&jpeg)?;
+                }
+            }
+            viewer.join().unwrap()?;
+            assert!(released);
+            assert_eq!(captures, 61);
+            assert!(shared.view.lock().unwrap().frame.is_some());
+            eprintln!("Synthetic loopback: {:.1} FPS", 60.0 / started.elapsed().as_secs_f64());
+            Ok(())
+        })
     }
 }

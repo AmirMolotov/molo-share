@@ -152,11 +152,13 @@ pub enum Quality {
 pub struct Frames {
     pixels: Vec<u8>,
     previous: Vec<u8>,
+    surface: Option<(i32, i32, Capture)>,
 }
 
 impl Frames {
     pub fn invalidate(&mut self) {
         self.previous.clear();
+        self.surface = None;
     }
 
     pub fn capture(
@@ -171,7 +173,7 @@ impl Frames {
             Quality::Sharp => (2560.0, 87),
             Quality::Legacy => (1536.0, 66),
         };
-        let (width, height) = capture_pixels(bounds, limit, &mut self.pixels)?;
+        let (width, height) = capture_pixels(bounds, limit, &mut self.pixels, &mut self.surface)?;
         if skip_unchanged && self.pixels == self.previous {
             return Ok(None);
         }
@@ -201,31 +203,40 @@ impl Frames {
     }
 }
 
-fn capture_pixels(bounds: RECT, limit: f32, pixels: &mut Vec<u8>) -> Result<(u16, u16)> {
+fn capture_pixels(
+    bounds: RECT,
+    limit: f32,
+    pixels: &mut Vec<u8>,
+    surface: &mut Option<(i32, i32, Capture)>,
+) -> Result<(u16, u16)> {
     let original_width = bounds.right - bounds.left;
     let original_height = bounds.bottom - bounds.top;
     let ratio = (limit / original_width.max(original_height) as f32).min(1.0);
     let width = (original_width as f32 * ratio).round().max(1.0) as i32;
     let height = (original_height as f32 * ratio).round().max(1.0) as i32;
-    let mut capture = Capture {
-        screen: unsafe { GetDC(None) },
-        memory: HDC::default(),
-        bitmap: HBITMAP::default(),
-    };
-    ensure!(
-        !capture.screen.is_invalid(),
-        "The Windows desktop cannot be captured"
-    );
-    capture.memory = unsafe { CreateCompatibleDC(Some(capture.screen)) };
-    ensure!(
-        !capture.memory.is_invalid(),
-        "Could not create the capture context"
-    );
-    capture.bitmap = unsafe { CreateCompatibleBitmap(capture.screen, width, height) };
-    ensure!(
-        !capture.bitmap.is_invalid(),
-        "Could not allocate the capture frame"
-    );
+    if !matches!(surface, Some((w, h, _)) if (*w, *h) == (width, height)) {
+        let mut capture = Capture {
+            screen: unsafe { GetDC(None) },
+            memory: HDC::default(),
+            bitmap: HBITMAP::default(),
+        };
+        ensure!(
+            !capture.screen.is_invalid(),
+            "The Windows desktop cannot be captured"
+        );
+        capture.memory = unsafe { CreateCompatibleDC(Some(capture.screen)) };
+        ensure!(
+            !capture.memory.is_invalid(),
+            "Could not create the capture context"
+        );
+        capture.bitmap = unsafe { CreateCompatibleBitmap(capture.screen, width, height) };
+        ensure!(
+            !capture.bitmap.is_invalid(),
+            "Could not allocate the capture frame"
+        );
+        *surface = Some((width, height, capture));
+    }
+    let (_, _, capture) = surface.as_ref().unwrap();
     let mut info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,

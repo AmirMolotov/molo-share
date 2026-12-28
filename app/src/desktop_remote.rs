@@ -349,10 +349,13 @@ fn read_json<T: DeserializeOwned>(io: &mut impl Read) -> Result<T> {
 }
 
 fn write_json(io: &mut impl Write, value: &impl Serialize) -> Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    ensure!(bytes.len() <= MAX_MESSAGE, "Remote message is too large");
-    io.write_all(&(bytes.len() as u32).to_be_bytes())?;
-    io.write_all(&bytes)?;
+    // Send the length and JSON in one TLS write.
+    let mut message = vec![0; 4];
+    serde_json::to_writer(&mut message, value)?;
+    let length = message.len() - 4;
+    ensure!(length <= MAX_MESSAGE, "Remote message is too large");
+    message[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    io.write_all(&message)?;
     Ok(())
 }
 
